@@ -11,6 +11,7 @@ pub mod doctor;
 pub mod download;
 pub mod http_policy;
 pub mod install;
+pub mod login;
 pub mod launcher;
 pub mod metadata;
 pub mod origin;

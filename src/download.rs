@@ -286,6 +286,46 @@ pub fn get_text<E: Fn(&str) -> Option<String>>(
     Ok((status, text))
 }
 
+/// POST a JSON body and read a small text response (login endpoints).
+pub fn post_json<E: Fn(&str) -> Option<String>>(
+    url: &str,
+    body: &serde_json::Value,
+    config: &ClientConfig,
+    get_env: &E,
+) -> Result<(u16, String), DownloadError> {
+    let agent = build_agent(config, url, get_env)?;
+    let payload = body.to_string();
+    let response = match agent
+        .post(url)
+        .set("content-type", "application/json")
+        .send_string(&payload)
+    {
+        Ok(response) => response,
+        Err(ureq::Error::Status(_, response)) => response,
+        Err(ureq::Error::Transport(error)) => {
+            return Err(DownloadError::new(
+                format!("Request failed: {error}"),
+                true,
+                Some(url.to_string()),
+            ));
+        }
+    };
+    let status = response.status();
+    let mut text = String::new();
+    response
+        .into_reader()
+        .take(MAX_TEXT_BYTES)
+        .read_to_string(&mut text)
+        .map_err(|error| {
+            DownloadError::new(
+                format!("Failed to read response: {error}"),
+                true,
+                Some(url.to_string()),
+            )
+        })?;
+    Ok((status, text))
+}
+
 /// Download `url` into `destination`, resuming a saved partial file when the
 /// server supports Range requests.
 pub fn download_file<E, F>(

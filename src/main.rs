@@ -12,6 +12,9 @@ use freebuff::doctor::{
 use freebuff::download::{ClientConfig, Progress};
 use freebuff::deferred::adopt_orphaned_staged_updates;
 use freebuff::launcher::{LaunchContext, current_installed_version, ensure_binary_ready, handle_exit};
+use freebuff::login::{
+    DEFAULT_FREEBUFF_WEB_URL, LoginOutcome, compute_fingerprint_id, run_plain_login,
+};
 use freebuff::target::{
     arch_from_rust_arch, detect_machine_has_avx2_with_record, platform_from_rust_os,
     probe_cpu_avx2,
@@ -48,8 +51,7 @@ fn main() -> ExitCode {
 
     match args.command {
         Some(CliCommand::Login) => {
-            eprintln!("login: not implemented yet");
-            return ExitCode::from(1);
+            return run_login_cli();
         }
         Some(CliCommand::Doctor) => {
             // Already handled above; keep this arm for completeness.
@@ -66,6 +68,57 @@ fn main() -> ExitCode {
         Ok(status) => ExitCode::from(status.code().unwrap_or(1).clamp(0, 255) as u8),
         Err(error) => {
             eprintln!("{error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_login_cli() -> ExitCode {
+    let Ok((platform, _arch)) = platform_and_arch() else {
+        eprintln!("Unsupported platform: {} {}", env::consts::OS, env::consts::ARCH);
+        return ExitCode::from(1);
+    };
+    let get_env = |name: &str| env::var(name).ok();
+    let Some(home_dir) = home_dir_from_env(get_env) else {
+        eprintln!("Could not determine home directory");
+        return ExitCode::from(1);
+    };
+    let config = Config::new(
+        DEFAULT_PACKAGE_NAME,
+        platform,
+        &home_dir,
+        std::process::id(),
+        false,
+    );
+    let client = ClientConfig {
+        user_agent: config.user_agent.clone(),
+        timeout: Duration::from_millis(config.request_timeout_ms),
+        max_redirects: 10,
+    };
+    let base_url = env::var("NEXT_PUBLIC_FREEBUFF_APP_URL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_FREEBUFF_WEB_URL.to_string());
+    let fingerprint_id = compute_fingerprint_id();
+    match run_plain_login(
+        &config,
+        &base_url,
+        &client,
+        &get_env,
+        &fingerprint_id,
+        std::thread::sleep,
+    ) {
+        Ok(LoginOutcome::Success) => ExitCode::SUCCESS,
+        Ok(LoginOutcome::Timeout) => {
+            eprintln!("Login timed out. Please try again.");
+            ExitCode::from(1)
+        }
+        Ok(LoginOutcome::Aborted) => {
+            eprintln!("Login was aborted.");
+            ExitCode::from(1)
+        }
+        Err(error) => {
+            eprintln!("Failed to generate login URL: {error}");
             ExitCode::from(1)
         }
     }
