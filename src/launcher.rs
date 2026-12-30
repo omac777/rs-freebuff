@@ -2,13 +2,16 @@
 
 use std::fs;
 use std::io;
-use std::process::{Command, ExitStatus};
+use std::process::{Child, Command, ExitStatus};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use thiserror::Error;
 
 use crate::config::Config;
 use crate::cpu_record::write_cpu_feature_record;
+use crate::deferred::install_pending_update;
 use crate::crash::{FallbackInput, plan_baseline_fallback};
 use crate::download::{ClientConfig, Progress};
 use crate::install::{
@@ -20,6 +23,7 @@ use crate::target::{
     download_target_key, is_target_allowed_for_machine, platform_key, probe_cpu_avx2,
     target_override,
 };
+use crate::update::{DEFAULT_CHECK_DELAY, UpdateContext, spawn_background_update};
 use crate::version::compare_versions;
 
 #[derive(Debug, Error)]
@@ -184,9 +188,30 @@ where
     E: Fn(&str) -> Option<String>,
     F: FnMut(Progress),
 {
+    let update_context = UpdateContext {
+        config: context.config.clone(),
+        client: context.client.clone(),
+        package_name: context.package_name.to_string(),
+        platform: context.platform.to_string(),
+        arch: context.arch.to_string(),
+        wrapper_version: context.wrapper_version.map(str::to_string),
+        own_checksums: context.own_checksums.cloned(),
+        has_avx2: context.has_avx2,
+        current_version: current_installed_version(context, get_env),
+    };
+    let session_running = Arc::new(AtomicBool::new(true));
     let started = Instant::now();
-    let status = spawn_installed_binary(context.config, args)?;
+    let mut child = spawn_installed_child(context.config, args)?;
+    let update_rx = spawn_background_update(
+        update_context,
+        Arc::clone(&session_running),
+        DEFAULT_CHECK_DELAY,
+    );
+    let status = child.wait()?;
+    session_running.store(false, Ordering::SeqCst);
+    let pending_update = update_rx.and_then(|rx| rx.try_recv().ok());
     if status.success() {
+        install_pending_or_report(context, pending_update, get_env);
         return Ok(status);
     }
     let ms_alive = started.elapsed().as_millis() as u64;
@@ -283,8 +308,37 @@ where
     spawn_installed_binary(context.config, args).map_err(LauncherError::Io)
 }
 
-/// Start the installed binary with the original arguments and inherited stdio.
-pub fn spawn_installed_binary(config: &Config, args: &[String]) -> io::Result<ExitStatus> {
+fn install_pending_or_report<E>(
+    context: &LaunchContext<'_>,
+    pending_update: Option<crate::install::StagedBinary>,
+    get_env: &E,
+) where
+    E: Fn(&str) -> Option<String>,
+{
+    let Some(staged) = pending_update else {
+        return;
+    };
+    let current = current_installed_version(context, get_env);
+    match install_pending_update(&staged, context.config, current.as_deref()) {
+        Ok(Some(_report)) => {
+            println!(
+                "Updated {} to {}. Ready for your next launch.",
+                context.package_name, staged.version
+            );
+        }
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!(
+                "Could not install {} update: {error}",
+                context.package_name
+            );
+        }
+    }
+}
+
+/// Start the installed binary without waiting, with the original arguments and
+/// inherited stdio.
+pub fn spawn_installed_child(config: &Config, args: &[String]) -> io::Result<Child> {
     if !config.binary_path.exists() {
         let _ = fs::remove_file(&config.metadata_path);
         return Err(io::Error::new(
@@ -299,7 +353,13 @@ pub fn spawn_installed_binary(config: &Config, args: &[String]) -> io::Result<Ex
     let mut command = Command::new(&config.binary_path);
     command.args(args);
     command.env("CODEBUFF_LAUNCHER_PID", std::process::id().to_string());
-    command.status()
+    command.spawn()
+}
+
+/// Start the installed binary with the original arguments and inherited stdio,
+/// then wait for it to exit.
+pub fn spawn_installed_binary(config: &Config, args: &[String]) -> io::Result<ExitStatus> {
+    spawn_installed_child(config, args)?.wait()
 }
 
 #[cfg(test)]
