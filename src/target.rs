@@ -250,41 +250,17 @@ pub fn known_to_have_avx2(
 }
 
 /// Ask the OS whether this CPU has AVX2: true, false, or None when it cannot
-/// tell. Reads `/proc/cpuinfo` on x64 Linux.
+/// tell. Reads `/proc/cpuinfo` on x64 Linux. This is a thin x86_64 wrapper over
+/// the architecture-aware probes in `crate::cpu_feature`.
 pub fn probe_cpu_avx2() -> Option<bool> {
-    if std::env::consts::ARCH != "x86_64" {
-        return None;
-    }
-    if platform_from_rust_os(std::env::consts::OS) != Some("linux") {
-        return None;
-    }
-    let text = std::fs::read_to_string("/proc/cpuinfo").ok()?;
-    parse_cpuinfo_avx2(&text)
+    crate::cpu_feature::probe_cpu_avx2()
 }
 
 /// `/proc/cpuinfo` answers for the kernel's view of the CPU: true or false
-/// from its `flags` lines, None when it has none to read.
+/// from its `flags` lines, None when it has none to read. Kept as an x86_64
+/// helper; `crate::cpu_feature` covers aarch64 and riscv64 too.
 pub fn parse_cpuinfo_avx2(text: &str) -> Option<bool> {
-    let mut found_flags = false;
-    let mut has_avx2 = false;
-
-    for line in text.lines() {
-        let Some(rest) = line.strip_prefix("flags") else {
-            continue;
-        };
-        let Some(flags) = rest.trim_start().strip_prefix(':') else {
-            continue;
-        };
-        found_flags = true;
-        if flags
-            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .any(|token| token == "avx2")
-        {
-            has_avx2 = true;
-        }
-    }
-
-    found_flags.then_some(has_avx2)
+    crate::cpu_feature::parse_cpuinfo_flags_token(text, "flags", "avx2")
 }
 
 /// `sysctl -n hw.optional.avx2_0` prints 1 or 0 on an Intel Mac.
@@ -424,6 +400,23 @@ mod tests {
     fn cpuinfo_avx2_does_not_match_lookalike_token() {
         let text = "flags : avx2x notavx2 avx2_extra\n";
         assert_eq!(parse_cpuinfo_avx2(text), Some(false));
+    }
+
+    #[test]
+    fn mobile_and_riscv_targets_assume_capable_without_avx2() {
+        let env = |_name: &str| None;
+        // aarch64 and riscv64 have no baseline artifacts, so they always get
+        // the architecture's optimized target and never consult the AVX2 probe.
+        assert_eq!(
+            default_target_key("linux", "arm64", env, "freebuff", false),
+            "linux-arm64"
+        );
+        assert_eq!(
+            default_target_key("linux", "riscv64", env, "freebuff", false),
+            "linux-riscv64"
+        );
+        assert!(detect_machine_has_avx2("linux", "arm64", || None));
+        assert!(detect_machine_has_avx2("linux", "riscv64", || None));
     }
 
     #[test]

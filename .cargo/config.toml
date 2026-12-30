@@ -1,0 +1,11 @@
+# Target options for the Rust rewrite.
+#
+# riscv64: Milk-V Titan CP100 cores are RVA22U64. They implement Zba/Zbb/Zbc/Zbs
+# plus the CMO extensions and Zihintpause, as in the rs-fibmalloc workspace
+# config. Only the riscv64 target gets these features; x86_64 and aarch64 use
+# their defaults. Remove or override this table to build for a generic rv64gc
+# board without these extensions.
+[target.riscv64gc-unknown-linux-gnu]
+rustflags = [
+    "-C", "target-feature=+zba,+zbb,+zbc,+zbs,+zicbom,+zicboz,+zicbop,+zihintpause",
+]
