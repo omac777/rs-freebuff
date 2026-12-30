@@ -1,3 +1,4 @@
+pub mod agent_stream;
 pub mod archive;
 pub mod args;
 pub mod checksum;

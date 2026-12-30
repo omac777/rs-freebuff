@@ -384,6 +384,51 @@ pub fn api_json_request<E: Fn(&str) -> Option<String>>(
     Ok((status, text))
 }
 
+/// One streaming API response: status plus an unbuffered body reader.
+pub struct ApiStreamResponse {
+    pub status: u16,
+    pub reader: Box<dyn Read>,
+}
+
+/// POST JSON and leave the response body unread so the caller can consume an
+/// SSE stream incrementally. Redirects are not followed.
+pub fn api_stream_request<E: Fn(&str) -> Option<String>>(
+    url: &str,
+    body: &serde_json::Value,
+    token: &str,
+    user_agent: &str,
+    headers: &[(&str, &str)],
+    config: &ClientConfig,
+    get_env: &E,
+) -> Result<ApiStreamResponse, DownloadError> {
+    let agent = build_agent(config, url, get_env)?;
+    let mut request = agent
+        .post(url)
+        .set("authorization", &format!("Bearer {token}"))
+        .set("content-type", "application/json")
+        .set("user-agent", user_agent);
+    for (name, value) in headers {
+        request = request.set(name, value);
+    }
+    let result = request.send_string(&body.to_string());
+    let response = match result {
+        Ok(response) => response,
+        Err(ureq::Error::Status(_, response)) => response,
+        Err(ureq::Error::Transport(error)) => {
+            return Err(DownloadError::new(
+                format!("Request failed: {error}"),
+                true,
+                Some(url.to_string()),
+            ));
+        }
+    };
+    let status = response.status();
+    Ok(ApiStreamResponse {
+        status,
+        reader: Box::new(response.into_reader()),
+    })
+}
+
 /// Download `url` into `destination`, resuming a saved partial file when the
 /// server supports Range requests.
 pub fn download_file<E, F>(
