@@ -6,16 +6,26 @@ use std::time::Duration;
 use freebuff::args::{Command as CliCommand, HELP, parse_args};
 use freebuff::config::{Config, DEFAULT_PACKAGE_NAME, home_dir_from_env};
 use freebuff::display::{format_bytes, progress_bar};
+use freebuff::doctor::{
+    DoctorArgs, DoctorFormat, build_report, doctor_help, format_report, parse_doctor_args,
+};
 use freebuff::download::{ClientConfig, Progress};
 use freebuff::launcher::{LaunchContext, ensure_binary_ready, spawn_installed_binary};
 use freebuff::target::{
     arch_from_rust_arch, detect_machine_has_avx2, platform_from_rust_os, probe_cpu_avx2,
 };
+use freebuff::version::compare_versions;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() -> ExitCode {
     let raw_args: Vec<String> = env::args().skip(1).collect();
+
+    // `doctor` takes its own flags and must run before the normal parser.
+    if raw_args.first().map(String::as_str) == Some("doctor") {
+        return run_doctor_cli(&raw_args[1..]);
+    }
+
     let args = match parse_args(raw_args.iter().cloned()) {
         Ok(args) => args,
         Err(message) => {
@@ -40,8 +50,8 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
         Some(CliCommand::Doctor) => {
-            eprintln!("doctor: not implemented yet");
-            return ExitCode::from(1);
+            // Already handled above; keep this arm for completeness.
+            return run_doctor_cli(&[]);
         }
         Some(CliCommand::Import) => {
             eprintln!("/import: not implemented yet");
@@ -59,13 +69,16 @@ fn main() -> ExitCode {
     }
 }
 
+fn platform_and_arch() -> Result<(&'static str, &'static str), String> {
+    let platform = platform_from_rust_os(env::consts::OS)
+        .ok_or_else(|| format!("Unsupported platform: {} {}", env::consts::OS, env::consts::ARCH))?;
+    let arch = arch_from_rust_arch(env::consts::ARCH)
+        .ok_or_else(|| format!("Unsupported platform: {} {}", env::consts::OS, env::consts::ARCH))?;
+    Ok((platform, arch))
+}
+
 fn run_agent(raw_args: &[String]) -> Result<std::process::ExitStatus, Box<dyn std::error::Error>> {
-    let Some(platform) = platform_from_rust_os(env::consts::OS) else {
-        return Err(format!("Unsupported platform: {} {}", env::consts::OS, env::consts::ARCH).into());
-    };
-    let Some(arch) = arch_from_rust_arch(env::consts::ARCH) else {
-        return Err(format!("Unsupported platform: {} {}", env::consts::OS, env::consts::ARCH).into());
-    };
+    let (platform, arch) = platform_and_arch()?;
     let get_env = |name: &str| env::var(name).ok();
     let Some(home_dir) = home_dir_from_env(get_env) else {
         return Err("Could not determine home directory".into());
@@ -100,6 +113,76 @@ fn run_agent(raw_args: &[String]) -> Result<std::process::ExitStatus, Box<dyn st
 
     let status = spawn_installed_binary(&config, raw_args)?;
     Ok(status)
+}
+
+fn run_doctor_cli(args: &[String]) -> ExitCode {
+    let options = match parse_doctor_args(args) {
+        DoctorArgs::Help => {
+            print!("{}", doctor_help(DEFAULT_PACKAGE_NAME));
+            return ExitCode::SUCCESS;
+        }
+        DoctorArgs::Options(options) => options,
+    };
+
+    let Ok((platform, _arch)) = platform_and_arch() else {
+        eprintln!("Unsupported platform: {} {}", env::consts::OS, env::consts::ARCH);
+        return ExitCode::from(1);
+    };
+    let get_env = |name: &str| env::var(name).ok();
+    let Some(home_dir) = home_dir_from_env(get_env) else {
+        eprintln!("Could not determine home directory");
+        return ExitCode::from(1);
+    };
+
+    let config = Config::new(
+        DEFAULT_PACKAGE_NAME,
+        platform,
+        &home_dir,
+        std::process::id(),
+        false,
+    );
+
+    // Use the installed binary version when known; otherwise the launcher's.
+    let installed_version = freebuff::metadata::read_metadata(&config.metadata_path)
+        .and_then(|metadata| metadata.version().map(str::to_string));
+    let version = installed_version.as_deref().unwrap_or(VERSION);
+    let launcher_version = if compare_versions(version, VERSION) < 0 {
+        Some(VERSION)
+    } else {
+        None
+    };
+
+    let app_version = version.to_string();
+
+    if options.format == DoctorFormat::Text {
+        println!("Checking this computer (read-only)…\n");
+    }
+
+    let client = ClientConfig {
+        user_agent: config.user_agent.clone(),
+        timeout: Duration::from_millis(config.download_request_timeout_ms),
+        max_redirects: 10,
+    };
+    let report = build_report(
+        &config,
+        platform,
+        &app_version,
+        launcher_version,
+        &options,
+        &client,
+        &get_env,
+    );
+    print!("{}", format_report(&report, &options, DEFAULT_PACKAGE_NAME));
+
+    let has_error = report
+        .findings
+        .iter()
+        .any(|item| item.severity == freebuff::doctor::Severity::Error);
+    if has_error {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 fn print_progress(progress: Progress) {

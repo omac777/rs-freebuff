@@ -4,6 +4,7 @@ pub mod checksum;
 pub mod config;
 pub mod crash;
 pub mod display;
+pub mod doctor;
 pub mod download;
 pub mod http_policy;
 pub mod install;
