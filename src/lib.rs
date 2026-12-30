@@ -1,5 +1,8 @@
+pub mod archive;
 pub mod args;
 pub mod checksum;
+pub mod display;
+pub mod download;
 pub mod http_policy;
 pub mod origin;
 pub mod redirect;
