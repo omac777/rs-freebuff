@@ -9,6 +9,7 @@ pub mod deferred;
 pub mod crash;
 pub mod display;
 pub mod doctor;
+pub mod doctor_network;
 pub mod download;
 pub mod http_policy;
 pub mod install;

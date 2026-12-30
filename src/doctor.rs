@@ -465,6 +465,12 @@ pub fn build_report<E: Fn(&str) -> Option<String>>(
         is_pid_alive,
     ));
 
+    // Network, TLS, DNS, hosts, proxy, environment, and clock checks.
+    let api_url = crate::doctor_network::api_base_url(get_env);
+    findings.extend(crate::doctor_network::network_findings(
+        &api_url, get_env,
+    ));
+
     DoctorReport {
         version: 1,
         product: "cli",
