@@ -60,8 +60,7 @@ fn main() -> ExitCode {
             return run_doctor_cli(&[]);
         }
         Some(CliCommand::Import) => {
-            eprintln!("/import: not implemented yet");
-            return ExitCode::from(1);
+            return run_import_command();
         }
         None => {}
     }
@@ -73,6 +72,32 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+fn run_import_command() -> ExitCode {
+    let Ok((platform, _arch)) = platform_and_arch() else {
+        eprintln!("Unsupported platform: {} {}", env::consts::OS, env::consts::ARCH);
+        return ExitCode::from(1);
+    };
+    let get_env = |name: &str| env::var(name).ok();
+    let Some(home_dir) = home_dir_from_env(get_env) else {
+        eprintln!("Could not determine home directory");
+        return ExitCode::from(1);
+    };
+    let config = Config::new(
+        DEFAULT_PACKAGE_NAME,
+        platform,
+        &home_dir,
+        std::process::id(),
+        false,
+    );
+    let client = ClientConfig {
+        user_agent: config.user_agent.clone(),
+        timeout: Duration::from_millis(20_000),
+        max_redirects: 10,
+    };
+    println!("{}", freebuff::setup_import_local::run_import_cli(&config, &client));
+    ExitCode::SUCCESS
 }
 
 fn run_login_cli() -> ExitCode {

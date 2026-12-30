@@ -11,6 +11,8 @@ pub mod display;
 pub mod doctor;
 pub mod doctor_network;
 pub mod doctor_system;
+pub mod setup_import;
+pub mod setup_import_local;
 pub mod download;
 pub mod http_policy;
 pub mod install;

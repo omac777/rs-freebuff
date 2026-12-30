@@ -326,6 +326,64 @@ pub fn post_json<E: Fn(&str) -> Option<String>>(
     Ok((status, text))
 }
 
+/// Send an authenticated JSON request without following redirects. Used by
+/// the account setup-import endpoints. A 3xx response is returned as its
+/// status so callers treat it as a failure, matching `redirect: 'error'`.
+pub fn api_json_request<E: Fn(&str) -> Option<String>>(
+    method: &str,
+    url: &str,
+    body: Option<&serde_json::Value>,
+    token: &str,
+    config: &ClientConfig,
+    get_env: &E,
+) -> Result<(u16, String), DownloadError> {
+    let agent = build_agent(config, url, get_env)?;
+    let mut request = match method {
+        "GET" => agent.get(url),
+        "PUT" => agent.put(url),
+        "POST" => agent.post(url),
+        _ => {
+            return Err(DownloadError::new(
+                format!("Unsupported method: {method}"),
+                false,
+                Some(url.to_string()),
+            ));
+        }
+    };
+    request = request
+        .set("authorization", &format!("Bearer {token}"))
+        .set("content-type", "application/json");
+    let result = match body {
+        Some(body) => request.send_string(&body.to_string()),
+        None => request.call(),
+    };
+    let response = match result {
+        Ok(response) => response,
+        Err(ureq::Error::Status(_, response)) => response,
+        Err(ureq::Error::Transport(error)) => {
+            return Err(DownloadError::new(
+                format!("Request failed: {error}"),
+                true,
+                Some(url.to_string()),
+            ));
+        }
+    };
+    let status = response.status();
+    let mut text = String::new();
+    response
+        .into_reader()
+        .take(MAX_TEXT_BYTES)
+        .read_to_string(&mut text)
+        .map_err(|error| {
+            DownloadError::new(
+                format!("Failed to read response: {error}"),
+                true,
+                Some(url.to_string()),
+            )
+        })?;
+    Ok((status, text))
+}
+
 /// Download `url` into `destination`, resuming a saved partial file when the
 /// server supports Range requests.
 pub fn download_file<E, F>(
