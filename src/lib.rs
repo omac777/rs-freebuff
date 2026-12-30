@@ -1,11 +1,14 @@
 pub mod archive;
 pub mod args;
 pub mod checksum;
+pub mod config;
 pub mod display;
 pub mod download;
 pub mod http_policy;
+pub mod metadata;
 pub mod origin;
 pub mod redirect;
+pub mod release;
 pub mod target;
 pub mod version;
 pub mod web_url;

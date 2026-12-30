@@ -14,6 +14,7 @@ use crate::redirect::evaluate_redirect;
 use crate::web_url::{hostname, parse_absolute};
 
 const READ_BUFFER_BYTES: usize = 64 * 1024;
+const MAX_TEXT_BYTES: u64 = 10 * 1024 * 1024;
 const DEFAULT_TIMEOUT_SECONDS: u64 = 30;
 const DEFAULT_MAX_REDIRECTS: u32 = 10;
 const DEFAULT_MAX_ATTEMPTS: u32 = 3;
@@ -259,6 +260,30 @@ fn get_with_env<E: Fn(&str) -> Option<String>>(
 
         return Ok((response, current_url));
     }
+}
+
+/// Fetch a small text response (registry metadata) with the same redirect
+/// and proxy policy as downloads.
+pub fn get_text<E: Fn(&str) -> Option<String>>(
+    url: &str,
+    config: &ClientConfig,
+    get_env: &E,
+) -> Result<(u16, String), DownloadError> {
+    let (response, response_url) = get_with_env(url, &[], config, get_env)?;
+    let status = response.status();
+    let mut text = String::new();
+    response
+        .into_reader()
+        .take(MAX_TEXT_BYTES)
+        .read_to_string(&mut text)
+        .map_err(|error| {
+            DownloadError::new(
+                format!("Failed to read response: {error}"),
+                true,
+                Some(response_url),
+            )
+        })?;
+    Ok((status, text))
 }
 
 /// Download `url` into `destination`, resuming a saved partial file when the
