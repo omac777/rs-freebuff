@@ -4,7 +4,7 @@
 //! asset, which GitHub serves from *.githubusercontent.com. Every other
 //! redirect target is refused.
 
-use crate::url::Url;
+use crate::web_url::{hostname, parse_absolute, resolve};
 
 const REDIRECT_ALLOWED_HOSTS: [&str; 5] = [
     "codebuff.com",
@@ -37,41 +37,40 @@ pub fn evaluate_redirect(
     location: &str,
     original_url: Option<&str>,
 ) -> Result<String, String> {
-    let current = Url::parse_absolute(current_url)
+    let current = parse_absolute(current_url)
         .map_err(|_| format!("Redirect to an invalid URL: {current_url}"))?;
 
-    let target = current
-        .resolve(location)
+    let target = resolve(&current, location)
         .map_err(|_| format!("Redirect to an invalid URL: {location}"))?;
 
-    if target.scheme != "http" && target.scheme != "https" {
+    let scheme = target.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("Redirect to unsupported protocol: {scheme}:"));
+    }
+
+    let target_host = hostname(&target);
+    if current.scheme() == "https" && scheme == "http" {
         return Err(format!(
-            "Redirect to unsupported protocol: {}:",
-            target.scheme
+            "Refusing redirect from https to insecure http host {target_host}"
         ));
     }
 
-    if current.scheme == "https" && target.scheme == "http" {
-        return Err(format!(
-            "Refusing redirect from https to insecure http host {}",
-            target.host
-        ));
-    }
-
-    let original = match original_url {
-        Some(url) => Url::parse_absolute(url)
-            .map_err(|_| format!("Redirect to an invalid URL: {url}"))?,
-        None => current,
+    let original_host = match original_url {
+        Some(url) => {
+            let parsed = parse_absolute(url)
+                .map_err(|_| format!("Redirect to an invalid URL: {url}"))?;
+            hostname(&parsed)
+        }
+        None => hostname(&current),
     };
 
-    if !is_redirect_host_allowed(&target.host, &original.host) {
+    if !is_redirect_host_allowed(&target_host, &original_host) {
         return Err(format!(
-            "Refusing redirect to unexpected host {}",
-            target.host
+            "Refusing redirect to unexpected host {target_host}"
         ));
     }
 
-    Ok(target.href())
+    Ok(target.to_string())
 }
 
 #[cfg(test)]

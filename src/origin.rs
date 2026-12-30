@@ -1,12 +1,22 @@
 //! Pure release-origin, version, and checksum checks ported from `launcher.js`.
 
-use crate::url::Url;
+use regex::Regex;
+use std::sync::LazyLock;
+
+use crate::web_url::{host_with_port, hostname, is_bare_origin, parse_absolute};
 
 pub const DEFAULT_DOWNLOAD_ORIGIN: &str = "https://codebuff.com";
 
 /// Registrable domains that serve release downloads. An https override must
 /// name one of these or a subdomain of one.
 pub const RELEASE_ORIGIN_DOMAINS: [&str; 2] = ["codebuff.com", "freebuff.com"];
+
+static STRICT_RELEASE_VERSION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})(?:-(?:0|[1-9]\d{0,8}|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d{0,8}|\d*[A-Za-z-][0-9A-Za-z-]*))*)?$",
+    )
+    .expect("release version pattern is valid")
+});
 
 pub fn is_release_origin_host(hostname: &str) -> bool {
     let host = hostname.to_ascii_lowercase();
@@ -39,7 +49,7 @@ pub fn resolve_download_origin(configured_origin: Option<&str>) -> (String, Opti
     }
 
     let trimmed = raw.trim().trim_end_matches('/');
-    let Ok(parsed) = Url::parse_absolute(trimmed) else {
+    let Ok(parsed) = parse_absolute(trimmed) else {
         return (
             DEFAULT_DOWNLOAD_ORIGIN.to_string(),
             Some(format!(
@@ -48,28 +58,28 @@ pub fn resolve_download_origin(configured_origin: Option<&str>) -> (String, Opti
         );
     };
 
-    let is_http = parsed.scheme == "http" || parsed.scheme == "https";
-    let is_local = is_local_hostname(&parsed.host);
+    let scheme = parsed.scheme();
+    let host = hostname(&parsed);
+    let is_http = scheme == "http" || scheme == "https";
+    let is_local = is_local_hostname(&host);
     // Only an origin: credentials or a query would ride along on every request.
-    let is_bare_origin = parsed.is_bare_origin();
+    let is_bare = is_bare_origin(&parsed);
 
-    if is_http && is_local && is_bare_origin {
+    if is_http && is_local && is_bare {
         return (trimmed.to_string(), None);
     }
-    if parsed.scheme == "https" && is_release_origin_host(&parsed.host) && is_bare_origin {
+    if scheme == "https" && is_release_origin_host(&host) && is_bare {
         return (trimmed.to_string(), None);
     }
 
-    let host = parsed.host_with_port();
-    let warning = if parsed.scheme == "https" {
+    let host = host_with_port(&parsed);
+    let warning = if scheme == "https" {
         format!(
-            "Ignoring NEXT_PUBLIC_CODEBUFF_APP_URL={}://{host}: release downloads come only from codebuff.com or freebuff.com (or localhost). Downloading from {DEFAULT_DOWNLOAD_ORIGIN}.",
-            parsed.scheme
+            "Ignoring NEXT_PUBLIC_CODEBUFF_APP_URL={scheme}://{host}: release downloads come only from codebuff.com or freebuff.com (or localhost). Downloading from {DEFAULT_DOWNLOAD_ORIGIN}."
         )
     } else {
         format!(
-            "Ignoring NEXT_PUBLIC_CODEBUFF_APP_URL={}://{host}: release downloads must use https (http is allowed only for localhost). Downloading from {DEFAULT_DOWNLOAD_ORIGIN}.",
-            parsed.scheme
+            "Ignoring NEXT_PUBLIC_CODEBUFF_APP_URL={scheme}://{host}: release downloads must use https (http is allowed only for localhost). Downloading from {DEFAULT_DOWNLOAD_ORIGIN}."
         )
     };
     (DEFAULT_DOWNLOAD_ORIGIN.to_string(), Some(warning))
@@ -79,52 +89,9 @@ pub fn resolve_download_origin(configured_origin: Option<&str>) -> (String, Opti
 /// name: strict `MAJOR.MINOR.PATCH` with an optional dot-separated
 /// alphanumeric prerelease, and nothing else.
 pub fn is_strict_release_version(version: &str) -> bool {
-    if version.is_empty() || version.len() > 64 || !version.is_ascii() {
-        return false;
-    }
-
-    let (core, prerelease) = match version.split_once('-') {
-        Some((core, prerelease)) => (core, Some(prerelease)),
-        None => (version, None),
-    };
-
-    let mut parts = core.split('.');
-    for _ in 0..3 {
-        let Some(part) = parts.next() else {
-            return false;
-        };
-        if !is_numeric_identifier(part) {
-            return false;
-        }
-    }
-    if parts.next().is_some() {
-        return false;
-    }
-
-    match prerelease {
-        None => true,
-        Some(value) => {
-            !value.is_empty()
-                && value.split('.').all(|identifier| {
-                    !identifier.is_empty()
-                        && identifier
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                        && (is_numeric_identifier(identifier)
-                            || identifier.bytes().any(|b| b.is_ascii_alphabetic() || b == b'-'))
-                })
-        }
-    }
-}
-
-fn is_numeric_identifier(value: &str) -> bool {
-    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
-    }
-    if value.len() > 1 && value.starts_with('0') {
-        return false;
-    }
-    value.len() <= 9
+    version.len() <= 64
+        && version.is_ascii()
+        && STRICT_RELEASE_VERSION.is_match(version)
 }
 
 pub fn is_sha256_hex(value: &str) -> bool {
