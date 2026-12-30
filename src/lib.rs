@@ -10,6 +10,7 @@ pub mod crash;
 pub mod display;
 pub mod doctor;
 pub mod doctor_network;
+pub mod doctor_system;
 pub mod download;
 pub mod http_policy;
 pub mod install;

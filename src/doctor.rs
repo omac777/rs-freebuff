@@ -44,7 +44,7 @@ pub struct Finding {
     pub steps: Vec<String>,
 }
 
-fn finding(
+pub(crate) fn finding(
     id: &str,
     severity: Severity,
     area: &str,
@@ -136,7 +136,7 @@ pub struct DoctorReport {
     pub findings: Vec<Finding>,
 }
 
-fn redact_path(path: &Path, include_paths: bool) -> String {
+pub(crate) fn redact_path(path: &Path, include_paths: bool) -> String {
     if include_paths {
         return path.display().to_string();
     }
@@ -469,6 +469,22 @@ pub fn build_report<E: Fn(&str) -> Option<String>>(
     let api_url = crate::doctor_network::api_base_url(get_env);
     findings.extend(crate::doctor_network::network_findings(
         &api_url, get_env,
+    ));
+
+    // Local system checks: PATH, Node, history, logs, processes, git, disk,
+    // temp, memory, file-watch limits, synced folders, architecture.
+    let cwd = std::env::current_dir().unwrap_or_else(|_| {
+        std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("/"))
+    });
+    findings.extend(crate::doctor_system::system_findings(
+        &config.config_dir,
+        &config.package_name,
+        &cwd,
+        options.include_paths,
+        platform,
+        get_env,
     ));
 
     DoctorReport {
