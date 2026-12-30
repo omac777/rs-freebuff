@@ -33,6 +33,8 @@ pub enum LoginError {
     Io(#[from] std::io::Error),
     #[error("credentials are not an object")]
     BadCredentials,
+    #[error("Login requires an interactive terminal")]
+    NotInteractive,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +62,7 @@ pub enum LoginOutcome {
 // Fingerprint
 // ---------------------------------------------------------------------------
 
-fn base64url(bytes: &[u8]) -> String {
+pub(crate) fn base64url(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] =
         b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -103,8 +105,8 @@ pub fn enhanced_fingerprint(machine_id: &str, platform: &str, arch: &str) -> Str
     format!("enhanced-{}", base64url(&digest))
 }
 
-fn random_legacy_suffix() -> String {
-    let mut bytes = [0u8; 6];
+pub(crate) fn random_bytes(len: usize) -> Vec<u8> {
+    let mut bytes = vec![0u8; len];
     let filled = fs::File::open("/dev/urandom")
         .and_then(|mut file| file.read_exact(&mut bytes))
         .is_ok();
@@ -113,11 +115,90 @@ fn random_legacy_suffix() -> String {
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);
-        let seed = format!("{nanos}:{}", std::process::id());
+        let seed = format!("{nanos}:{}:{len}", std::process::id());
         let digest = Sha256::digest(seed.as_bytes());
-        bytes.copy_from_slice(&digest[..6]);
+        for (index, slot) in bytes.iter_mut().enumerate() {
+            *slot = digest[index % digest.len()];
+        }
     }
-    base64url(&bytes).chars().take(8).collect()
+    bytes
+}
+
+fn random_legacy_suffix() -> String {
+    base64url(&random_bytes(6)).chars().take(8).collect()
+}
+
+/// Random UUID v4 for the optional `cli_flow` attribution parameter.
+pub fn random_uuid_v4() -> String {
+    let mut bytes = random_bytes(16);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+fn is_cli_flow_id(value: &str) -> bool {
+    let value = value.as_bytes();
+    if value.len() != 36 {
+        return false;
+    }
+    let hex = |c: u8| c.is_ascii_hexdigit();
+    for (index, byte) in value.iter().enumerate() {
+        match index {
+            8 | 13 | 18 | 23 => {
+                if *byte != b'-' {
+                    return false;
+                }
+            }
+            14 => {
+                if !(b'1'..=b'8').contains(byte) {
+                    return false;
+                }
+            }
+            19 => {
+                if !matches!(byte.to_ascii_lowercase(), b'8' | b'9' | b'a' | b'b') {
+                    return false;
+                }
+            }
+            _ => {
+                if !hex(*byte) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Add `cli_flow` to a usable login URL. Invalid flow ids and non-web URLs
+/// return the URL unchanged.
+pub fn with_cli_login_flow(login_url: &str, flow_id: &str) -> String {
+    if !is_cli_flow_id(flow_id) {
+        return login_url.to_string();
+    }
+    let Ok(mut url) = url::Url::parse(login_url) else {
+        return login_url.to_string();
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return login_url.to_string();
+    }
+    let pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(key, _)| key != "cli_flow")
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    url.set_query(None);
+    {
+        let mut query = url.query_pairs_mut();
+        for (key, value) in pairs {
+            query.append_pair(&key, &value);
+        }
+        query.append_pair("cli_flow", flow_id);
+    }
+    url.to_string()
 }
 
 /// Legacy random fingerprint when the machine id is unavailable.
@@ -146,6 +227,7 @@ pub fn generate_login_url<E: Fn(&str) -> Option<String>>(
     fingerprint_id: &str,
     client: &ClientConfig,
     get_env: &E,
+    cli_flow_id: Option<&str>,
 ) -> Result<LoginUrl, LoginError> {
     let url = format!("{}/api/auth/cli/code", trim_base(base_url));
     let body = json!({ "fingerprintId": fingerprint_id });
@@ -167,8 +249,12 @@ pub fn generate_login_url<E: Fn(&str) -> Option<String>>(
         .get("expiresAt")
         .and_then(Value::as_str)
         .ok_or(LoginError::LoginUrl)?;
+    let login_url = match cli_flow_id {
+        Some(flow_id) => with_cli_login_flow(login_url, flow_id),
+        None => login_url.to_string(),
+    };
     Ok(LoginUrl {
-        login_url: login_url.to_string(),
+        login_url,
         fingerprint_hash: fingerprint_hash.to_string(),
         expires_at: expires_at.to_string(),
     })
@@ -334,7 +420,13 @@ where
     println!();
     println!("Generating login URL...");
 
-    let login = generate_login_url(base_url, fingerprint_id, client, get_env)?;
+    let login = generate_login_url(
+        base_url,
+        fingerprint_id,
+        client,
+        get_env,
+        Some(&random_uuid_v4()),
+    )?;
 
     println!();
     println!("Open this URL in your browser to log in:");
@@ -416,6 +508,32 @@ mod tests {
         let legacy = legacy_fingerprint();
         assert!(legacy.starts_with("codebuff-cli-"));
         assert_eq!(legacy.trim_start_matches("codebuff-cli-").len(), 8);
+    }
+
+    #[test]
+    fn cli_flow_attribution_validates_and_appends() {
+        let flow = random_uuid_v4();
+        assert!(is_cli_flow_id(&flow));
+        assert_eq!(
+            with_cli_login_flow("https://freebuff.com/auth/login?code=abc", &flow),
+            format!("https://freebuff.com/auth/login?code=abc&cli_flow={flow}")
+        );
+        // Existing cli_flow is replaced; invalid ids and non-web schemes are ignored.
+        assert_eq!(
+            with_cli_login_flow(
+                "https://freebuff.com/auth/login?cli_flow=old&code=abc",
+                &flow
+            ),
+            format!("https://freebuff.com/auth/login?code=abc&cli_flow={flow}")
+        );
+        assert_eq!(
+            with_cli_login_flow("https://freebuff.com/auth/login", "not-a-uuid"),
+            "https://freebuff.com/auth/login"
+        );
+        assert_eq!(
+            with_cli_login_flow("file:///tmp/x", &flow),
+            "file:///tmp/x"
+        );
     }
 
     #[test]

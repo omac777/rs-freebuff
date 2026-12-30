@@ -1,5 +1,5 @@
 use std::env;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -13,8 +13,10 @@ use freebuff::download::{ClientConfig, Progress};
 use freebuff::deferred::adopt_orphaned_staged_updates;
 use freebuff::launcher::{LaunchContext, current_installed_version, ensure_binary_ready, handle_exit};
 use freebuff::login::{
-    DEFAULT_FREEBUFF_WEB_URL, LoginOutcome, compute_fingerprint_id, run_plain_login,
+    DEFAULT_FREEBUFF_WEB_URL, LoginOutcome, compute_fingerprint_id, read_auth_token,
+    run_plain_login,
 };
+use freebuff::normal_login::run_normal_login;
 use freebuff::target::{
     arch_from_rust_arch, detect_machine_has_avx2_with_record, platform_from_rust_os,
     probe_cpu_avx2,
@@ -181,6 +183,38 @@ fn run_agent(raw_args: &[String]) -> Result<std::process::ExitStatus, Box<dyn st
 
     ensure_binary_ready(&context, &get_env, print_progress)?;
     eprintln!();
+
+    // Normal login gate, as the reference TUI shows its modal when no login
+    // exists. Non-interactive runs keep the old behavior and let the binary
+    // decide; the plain-text fallback stays `freebuff login`.
+    let has_token = read_auth_token(&config).is_some()
+        || env::var("CODEBUFF_API_KEY")
+            .ok()
+            .is_some_and(|value| !value.is_empty());
+    if !has_token && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        let base_url = env::var("NEXT_PUBLIC_FREEBUFF_APP_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_FREEBUFF_WEB_URL.to_string());
+        let fingerprint_id = compute_fingerprint_id();
+        match run_normal_login(
+            &config,
+            &base_url,
+            &client,
+            |name: &str| env::var(name).ok(),
+            &fingerprint_id,
+            false,
+        ) {
+            Ok(LoginOutcome::Success) => {}
+            Ok(LoginOutcome::Timeout) => {
+                return Err("Login timed out. Please try again.".into());
+            }
+            Ok(LoginOutcome::Aborted) => return Err("Login was aborted.".into()),
+            Err(error) => {
+                return Err(format!("Failed to generate login URL: {error}").into());
+            }
+        }
+    }
 
     let status = handle_exit(&context, raw_args, &get_env, print_progress)?;
     Ok(status)
