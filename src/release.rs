@@ -241,11 +241,11 @@ mod tests {
 
     #[test]
     fn registry_document_is_parsed() {
-        let body = r#"{
+        let body = r###"{
             "name": "freebuff",
             "version": "0.2.39",
             "binaryChecksums": { "linux-x64": "abcd" }
-        }"#;
+        }"###;
         let release = parse_registry_release(body).expect("valid registry document");
         assert_eq!(release.version, "0.2.39");
         let map = release.binary_checksums.expect("checksum map");
@@ -254,7 +254,7 @@ mod tests {
 
     #[test]
     fn registry_document_with_unsafe_version_is_rejected() {
-        let body = r#"{"version":"../evil"}"#;
+        let body = r###"{"version":"../evil"}"###;
         assert!(parse_registry_release(body).is_none());
         assert!(parse_registry_release("not json").is_none());
     }

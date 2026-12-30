@@ -4,6 +4,7 @@ pub mod checksum;
 pub mod config;
 pub mod cpu_feature;
 pub mod cpu_record;
+pub mod deferred;
 pub mod crash;
 pub mod display;
 pub mod doctor;

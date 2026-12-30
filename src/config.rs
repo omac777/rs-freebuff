@@ -19,6 +19,7 @@ pub struct Config {
     pub request_timeout_ms: u64,
     pub download_request_timeout_ms: u64,
     pub download_max_attempts: u32,
+    pub defer_updates_until_exit: bool,
 }
 
 pub fn home_dir_from_env(get: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
@@ -58,6 +59,7 @@ impl Config {
             request_timeout_ms: 20_000,
             download_request_timeout_ms: 120_000,
             download_max_attempts: 3,
+            defer_updates_until_exit,
         }
     }
 }

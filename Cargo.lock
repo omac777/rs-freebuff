@@ -190,6 +190,7 @@ name = "freebuff"
 version = "0.2.39"
 dependencies = [
  "flate2",
+ "libc",
  "regex",
  "semver",
  "serde",

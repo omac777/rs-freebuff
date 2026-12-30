@@ -10,7 +10,8 @@ use freebuff::doctor::{
     DoctorArgs, DoctorFormat, build_report, doctor_help, format_report, parse_doctor_args,
 };
 use freebuff::download::{ClientConfig, Progress};
-use freebuff::launcher::{LaunchContext, ensure_binary_ready, handle_exit};
+use freebuff::deferred::adopt_orphaned_staged_updates;
+use freebuff::launcher::{LaunchContext, current_installed_version, ensure_binary_ready, handle_exit};
 use freebuff::target::{
     arch_from_rust_arch, detect_machine_has_avx2_with_record, platform_from_rust_os,
     probe_cpu_avx2,
@@ -113,6 +114,17 @@ fn run_agent(raw_args: &[String]) -> Result<std::process::ExitStatus, Box<dyn st
         own_checksums: None,
         has_avx2,
     };
+
+    let installed_version = current_installed_version(&context, &get_env);
+    let _ = adopt_orphaned_staged_updates(
+        &config,
+        platform,
+        arch,
+        DEFAULT_PACKAGE_NAME,
+        has_avx2,
+        &get_env,
+        installed_version.as_deref(),
+    );
 
     ensure_binary_ready(&context, &get_env, print_progress)?;
     eprintln!();

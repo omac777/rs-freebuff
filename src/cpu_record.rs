@@ -102,7 +102,7 @@ mod tests {
         assert_eq!(read_cpu_feature_record(&dir), None);
         fs::write(cache_path(&dir), "not json").expect("write bad record");
         assert_eq!(read_cpu_feature_record(&dir), None);
-        fs::write(cache_path(&dir), r#"{"avx2":"no"}"#).expect("write bad avx2 type");
+        fs::write(cache_path(&dir), r###"{"avx2":"no"}"###).expect("write bad avx2 type");
         assert_eq!(read_cpu_feature_record(&dir), None);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -110,7 +110,7 @@ mod tests {
     #[test]
     fn old_record_without_evidence_reads_as_none_evidence() {
         let dir = temp_root("old");
-        fs::write(cache_path(&dir), r#"{"avx2":false}"#).expect("write old record");
+        fs::write(cache_path(&dir), r###"{"avx2":false}"###).expect("write old record");
         let record = read_cpu_feature_record(&dir).expect("read old record");
         assert!(!record.avx2);
         assert_eq!(record.evidence, None);

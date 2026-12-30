@@ -657,7 +657,7 @@ mod tests {
         assert_eq!(signed_out[0].id, "auth.signed-out");
 
         let file = root.join("credentials.json");
-        fs::write(&file, r#"{"default":{"authToken":"secret"}}"#).expect("write credentials");
+        fs::write(&file, r###"{"default":{"authToken":"secret"}}"###).expect("write credentials");
         let ok = auth_findings(&root, "linux", false, "freebuff");
         assert!(ok.iter().any(|item| item.id == "auth.ok"));
 

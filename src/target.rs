@@ -527,7 +527,7 @@ mod tests {
         crate::cpu_record::clear_cpu_feature_record(&dir).expect("clear record");
         std::fs::write(
             crate::cpu_record::cache_path(&dir),
-            r#"{"avx2":false}"#,
+            r###"{"avx2":false}"###,
         )
         .expect("write old record");
         assert!(detect_machine_has_avx2_with_record(&dir, "linux", "x64", || {
