@@ -112,6 +112,87 @@ pub fn default_target_key(
     key
 }
 
+/// Decide whether an installed target may run on this machine.
+pub fn is_target_allowed_for_machine(
+    platform: &str,
+    arch: &str,
+    get_env: impl Fn(&str) -> Option<String>,
+    package_name: &str,
+    has_avx2: bool,
+    target: &str,
+) -> bool {
+    if let Some(override_target) = target_override(get_env, package_name) {
+        return target == override_target;
+    }
+    let key = platform_key(platform, arch);
+    let default_target = default_target_key(platform, arch, |_| None, package_name, has_avx2);
+    target == default_target || baseline_fallback_target(&key) == Some(target)
+}
+
+/// Pick the target for the next download, honoring an installed target when it
+/// is still allowed on this machine.
+pub fn download_target_key(
+    platform: &str,
+    arch: &str,
+    get_env: impl Fn(&str) -> Option<String>,
+    package_name: &str,
+    has_avx2: bool,
+    metadata_target: Option<&str>,
+) -> String {
+    if let Some(override_target) = target_override(&get_env, package_name) {
+        return override_target;
+    }
+    let key = platform_key(platform, arch);
+    let fallback = baseline_fallback_target(&key);
+    if let Some(target) = metadata_target
+        && is_target_allowed_for_machine(
+            platform,
+            arch,
+            &get_env,
+            package_name,
+            has_avx2,
+            target,
+        )
+    {
+        // An installed baseline keeps running, but with evidence that the CPU
+        // has AVX2 the next download goes back to the optimized build.
+        if Some(target) == fallback && has_avx2 {
+            return default_target_key(platform, arch, &get_env, package_name, has_avx2);
+        }
+        return target.to_string();
+    }
+    default_target_key(platform, arch, &get_env, package_name, has_avx2)
+}
+
+/// Detect AVX2 support. Non-x64 machines are assumed to have it, and because
+/// Linux can ask the kernel the read is cheap enough not to cache.
+pub fn detect_machine_has_avx2(
+    platform: &str,
+    arch: &str,
+    probe: impl FnOnce() -> Option<bool>,
+) -> bool {
+    if arch != "x64" {
+        return true;
+    }
+    if platform == "linux" {
+        return probe().unwrap_or(true);
+    }
+    true
+}
+
+/// Ask the OS whether this CPU has AVX2: true, false, or None when it cannot
+/// tell. Reads `/proc/cpuinfo` on x64 Linux.
+pub fn probe_cpu_avx2() -> Option<bool> {
+    if std::env::consts::ARCH != "x86_64" {
+        return None;
+    }
+    if platform_from_rust_os(std::env::consts::OS) != Some("linux") {
+        return None;
+    }
+    let text = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+    parse_cpuinfo_avx2(&text)
+}
+
 /// `/proc/cpuinfo` answers for the kernel's view of the CPU: true or false
 /// from its `flags` lines, None when it has none to read.
 pub fn parse_cpuinfo_avx2(text: &str) -> Option<bool> {
@@ -274,6 +355,90 @@ mod tests {
     fn cpuinfo_avx2_does_not_match_lookalike_token() {
         let text = "flags : avx2x notavx2 avx2_extra\n";
         assert_eq!(parse_cpuinfo_avx2(text), Some(false));
+    }
+
+    #[test]
+    fn machine_avx2_detection_matches_platform_rules() {
+        assert!(detect_machine_has_avx2("linux", "arm64", || None));
+        assert!(!detect_machine_has_avx2("linux", "x64", || Some(false)));
+        assert!(detect_machine_has_avx2("linux", "x64", || Some(true)));
+        assert!(detect_machine_has_avx2("linux", "x64", || None));
+        assert!(detect_machine_has_avx2("darwin", "x64", || Some(false)));
+    }
+
+    #[test]
+    fn allowed_targets_respect_baseline_fallback() {
+        let env = |_name: &str| None;
+        assert!(is_target_allowed_for_machine(
+            "linux",
+            "x64",
+            env,
+            "freebuff",
+            false,
+            "linux-x64-baseline"
+        ));
+        assert!(!is_target_allowed_for_machine(
+            "linux",
+            "x64",
+            env,
+            "freebuff",
+            false,
+            "linux-x64"
+        ));
+        assert!(is_target_allowed_for_machine(
+            "linux",
+            "x64",
+            env,
+            "freebuff",
+            true,
+            "linux-x64"
+        ));
+        assert!(!is_target_allowed_for_machine(
+            "linux",
+            "x64",
+            env,
+            "freebuff",
+            true,
+            "darwin-arm64"
+        ));
+    }
+
+    #[test]
+    fn installed_baseline_returns_to_optimized_with_avx2_evidence() {
+        let env = |_name: &str| None;
+        assert_eq!(
+            download_target_key(
+                "linux",
+                "x64",
+                env,
+                "freebuff",
+                true,
+                Some("linux-x64-baseline")
+            ),
+            "linux-x64"
+        );
+        assert_eq!(
+            download_target_key(
+                "linux",
+                "x64",
+                env,
+                "freebuff",
+                false,
+                Some("linux-x64-baseline")
+            ),
+            "linux-x64-baseline"
+        );
+        assert_eq!(
+            download_target_key(
+                "linux",
+                "x64",
+                env,
+                "freebuff",
+                true,
+                Some("darwin-arm64")
+            ),
+            "linux-x64"
+        );
     }
 
     #[test]

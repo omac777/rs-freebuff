@@ -6,6 +6,7 @@ pub mod display;
 pub mod download;
 pub mod http_policy;
 pub mod install;
+pub mod launcher;
 pub mod metadata;
 pub mod origin;
 pub mod redirect;
