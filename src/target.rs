@@ -3,6 +3,12 @@
 //! Target keys match the published `binaryChecksums` map, with
 //! `linux-riscv64` added for the Rust rewrite.
 
+use std::path::Path;
+
+use crate::cpu_record::{
+    clear_cpu_feature_record, read_cpu_feature_record, write_cpu_feature_record,
+};
+
 pub const PLATFORM_TARGET_KEYS: [&str; 9] = [
     "linux-x64",
     "linux-x64-baseline",
@@ -178,6 +184,69 @@ pub fn detect_machine_has_avx2(
         return probe().unwrap_or(true);
     }
     true
+}
+
+/// Detect AVX2 support, honoring a persisted CPU record. A record without
+/// evidence comes from an older launcher and is re-checked once against the
+/// OS probe. Linux probes `/proc/cpuinfo`; other platforms assume AVX2 and
+/// rely on the crash fallback to correct them.
+pub fn detect_machine_has_avx2_with_record(
+    config_dir: &Path,
+    platform: &str,
+    arch: &str,
+    probe: impl Fn() -> Option<bool>,
+) -> bool {
+    if arch != "x64" {
+        return true;
+    }
+
+    let probe_evidence = match platform {
+        "linux" => "cpuinfo",
+        "darwin" => "sysctl",
+        _ => "probe",
+    };
+
+    if let Some(record) = read_cpu_feature_record(config_dir) {
+        if record.avx2 || record.evidence.is_some() {
+            return record.avx2;
+        }
+        let probed = probe();
+        if probed != Some(true) {
+            let evidence = if probed == Some(false) {
+                probe_evidence
+            } else {
+                "crash"
+            };
+            let _ = write_cpu_feature_record(config_dir, false, evidence);
+            return false;
+        }
+        let _ = clear_cpu_feature_record(config_dir);
+    }
+
+    if platform == "linux" {
+        return probe().unwrap_or(true);
+    }
+    true
+}
+
+/// Positive evidence that this CPU runs the optimized build: a recorded
+/// verdict with evidence, or the OS probe. The optimistic default does not
+/// count.
+pub fn known_to_have_avx2(
+    config_dir: &Path,
+    has_avx2: bool,
+    probe: impl FnOnce() -> Option<bool>,
+) -> bool {
+    if !has_avx2 {
+        return false;
+    }
+    if let Some(record) = read_cpu_feature_record(config_dir)
+        && record.avx2
+        && record.evidence.is_some()
+    {
+        return true;
+    }
+    probe() == Some(true)
 }
 
 /// Ask the OS whether this CPU has AVX2: true, false, or None when it cannot
@@ -439,6 +508,41 @@ mod tests {
             ),
             "linux-x64"
         );
+    }
+
+    #[test]
+    fn cpu_record_overrides_probe_and_old_record_is_rechecked() {
+        let dir = std::env::temp_dir().join(format!(
+            "freebuff-target-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        crate::cpu_record::write_cpu_feature_record(&dir, false, "crash").expect("write record");
+        assert!(!detect_machine_has_avx2_with_record(&dir, "linux", "x64", || {
+            Some(true)
+        }));
+
+        crate::cpu_record::clear_cpu_feature_record(&dir).expect("clear record");
+        crate::cpu_record::write_cpu_feature_record(&dir, false, "crash").expect("write record");
+        // A record with evidence wins even when the probe disagrees.
+        assert!(!known_to_have_avx2(&dir, true, || Some(true)));
+
+        // Old record without evidence: probe true drops it.
+        crate::cpu_record::clear_cpu_feature_record(&dir).expect("clear record");
+        std::fs::write(
+            crate::cpu_record::cache_path(&dir),
+            r#"{"avx2":false}"#,
+        )
+        .expect("write old record");
+        assert!(detect_machine_has_avx2_with_record(&dir, "linux", "x64", || {
+            Some(true)
+        }));
+        assert!(crate::cpu_record::read_cpu_feature_record(&dir).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

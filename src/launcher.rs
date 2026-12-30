@@ -3,10 +3,13 @@
 use std::fs;
 use std::io;
 use std::process::{Command, ExitStatus};
+use std::time::Instant;
 
 use thiserror::Error;
 
 use crate::config::Config;
+use crate::cpu_record::write_cpu_feature_record;
+use crate::crash::{FallbackInput, plan_baseline_fallback};
 use crate::download::{ClientConfig, Progress};
 use crate::install::{
     InstallError, InstallOptions, StageRequest, install_staged_binary, stage_binary,
@@ -14,7 +17,8 @@ use crate::install::{
 use crate::metadata::read_metadata;
 use crate::release::{BinaryChecksums, ReleaseError, fetch_registry_release};
 use crate::target::{
-    download_target_key, is_target_allowed_for_machine, platform_key,
+    download_target_key, is_target_allowed_for_machine, platform_key, probe_cpu_avx2,
+    target_override,
 };
 use crate::version::compare_versions;
 
@@ -145,6 +149,138 @@ where
     let staged = stage_binary(&request, get_env, on_progress)?;
     install_staged_binary(&staged, context.config, &InstallOptions::default())?;
     Ok(())
+}
+
+/// Split an exit status into its code and signal name (on Unix).
+pub fn exit_code_and_signal(status: &ExitStatus) -> (Option<i32>, Option<&'static str>) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            let name = match signal {
+                4 => "SIGILL",
+                6 => "SIGABRT",
+                7 => "SIGBUS",
+                11 => "SIGSEGV",
+                9 => "SIGKILL",
+                15 => "SIGTERM",
+                _ => "UNKNOWN",
+            };
+            return (None, Some(name));
+        }
+    }
+    (status.code(), None)
+}
+
+/// Run the installed binary and, when it dies like a missing-AVX2 CPU, switch
+/// to the baseline build and relaunch it once.
+pub fn handle_exit<E, F>(
+    context: &LaunchContext<'_>,
+    args: &[String],
+    get_env: &E,
+    mut on_progress: F,
+) -> Result<ExitStatus, LauncherError>
+where
+    E: Fn(&str) -> Option<String>,
+    F: FnMut(Progress),
+{
+    let started = Instant::now();
+    let status = spawn_installed_binary(context.config, args)?;
+    if status.success() {
+        return Ok(status);
+    }
+    let ms_alive = started.elapsed().as_millis() as u64;
+    let (code, signal) = exit_code_and_signal(&status);
+
+    let metadata = read_metadata(&context.config.metadata_path);
+    let metadata_version = metadata
+        .as_ref()
+        .and_then(|metadata| metadata.version().map(str::to_string));
+    let metadata_target = metadata
+        .as_ref()
+        .map(|metadata| metadata.target.clone())
+        .filter(|target| !target.is_empty());
+    let current_target = match metadata_target.as_deref() {
+        Some(target) => target.to_string(),
+        None => download_target_key(
+            context.platform,
+            context.arch,
+            |name| get_env(name),
+            context.package_name,
+            context.has_avx2,
+            None,
+        ),
+    };
+    let explicit_target = target_override(|name| get_env(name), context.package_name);
+    let probed_avx2 = if context.platform == "linux" && context.arch == "x64" {
+        probe_cpu_avx2()
+    } else {
+        None
+    };
+    let probe_evidence = match context.platform {
+        "linux" => "cpuinfo",
+        "darwin" => "sysctl",
+        _ => "probe",
+    };
+
+    let Some(plan) = plan_baseline_fallback(&FallbackInput {
+        platform: context.platform,
+        arch: context.arch,
+        code,
+        signal,
+        ms_alive,
+        stderr_tail: "",
+        probe_avx2: probed_avx2,
+        probe_evidence,
+        explicit_target: explicit_target.as_deref(),
+        current_target: &current_target,
+    }) else {
+        return Ok(status);
+    };
+
+    if let Some(avx2) = plan.record_avx2 {
+        let _ = write_cpu_feature_record(
+            &context.config.config_dir,
+            avx2,
+            plan.record_evidence.unwrap_or("crash"),
+        );
+    }
+
+    let mut version = metadata_version;
+    let mut binary_checksums = None;
+    if version.is_none() {
+        let Some(release) = fetch_registry_release(
+            context.package_name,
+            "latest",
+            context.client,
+            get_env,
+        ) else {
+            return Ok(status);
+        };
+        version = Some(release.version);
+        binary_checksums = release.binary_checksums;
+    }
+    let Some(version) = version else {
+        return Ok(status);
+    };
+
+    let request = StageRequest {
+        config: context.config,
+        client: context.client,
+        package_name: context.package_name,
+        platform: context.platform,
+        arch: context.arch,
+        version: &version,
+        target_key: &plan.target,
+        provided_checksums: binary_checksums.as_ref(),
+        wrapper_version: context.wrapper_version,
+        own_checksums: context.own_checksums,
+        quiet: false,
+    };
+    let staged = stage_binary(&request, get_env, &mut on_progress)?;
+    install_staged_binary(&staged, context.config, &InstallOptions::default())?;
+
+    spawn_installed_binary(context.config, args).map_err(LauncherError::Io)
 }
 
 /// Start the installed binary with the original arguments and inherited stdio.

@@ -2,6 +2,7 @@ pub mod archive;
 pub mod args;
 pub mod checksum;
 pub mod config;
+pub mod cpu_record;
 pub mod crash;
 pub mod display;
 pub mod doctor;

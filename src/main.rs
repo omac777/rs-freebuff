@@ -10,9 +10,10 @@ use freebuff::doctor::{
     DoctorArgs, DoctorFormat, build_report, doctor_help, format_report, parse_doctor_args,
 };
 use freebuff::download::{ClientConfig, Progress};
-use freebuff::launcher::{LaunchContext, ensure_binary_ready, spawn_installed_binary};
+use freebuff::launcher::{LaunchContext, ensure_binary_ready, handle_exit};
 use freebuff::target::{
-    arch_from_rust_arch, detect_machine_has_avx2, platform_from_rust_os, probe_cpu_avx2,
+    arch_from_rust_arch, detect_machine_has_avx2_with_record, platform_from_rust_os,
+    probe_cpu_avx2,
 };
 use freebuff::version::compare_versions;
 
@@ -96,7 +97,12 @@ fn run_agent(raw_args: &[String]) -> Result<std::process::ExitStatus, Box<dyn st
         timeout: Duration::from_millis(config.download_request_timeout_ms),
         max_redirects: 10,
     };
-    let has_avx2 = detect_machine_has_avx2(platform, arch, probe_cpu_avx2);
+    let has_avx2 = detect_machine_has_avx2_with_record(
+        &config.config_dir,
+        platform,
+        arch,
+        probe_cpu_avx2,
+    );
     let context = LaunchContext {
         config: &config,
         client: &client,
@@ -111,7 +117,7 @@ fn run_agent(raw_args: &[String]) -> Result<std::process::ExitStatus, Box<dyn st
     ensure_binary_ready(&context, &get_env, print_progress)?;
     eprintln!();
 
-    let status = spawn_installed_binary(&config, raw_args)?;
+    let status = handle_exit(&context, raw_args, &get_env, print_progress)?;
     Ok(status)
 }
 
