@@ -51,6 +51,24 @@ impl ReleaseError {
         }
     }
 
+    pub fn verification_failed(
+        package_name: &str,
+        version: &str,
+        target: &str,
+        reason: &str,
+    ) -> Self {
+        Self {
+            message: format!(
+                "Downloaded {package_name} {version} ({target}) failed verification: {reason}"
+            ),
+            code: Some("ECHECKSUM"),
+            stage: "checksum",
+            retryable: false,
+            version: Some(version.to_string()),
+            target: Some(target.to_string()),
+        }
+    }
+
     pub fn missing_checksum(package_name: &str, version: &str, target: &str) -> Self {
         Self {
             message: format!(
