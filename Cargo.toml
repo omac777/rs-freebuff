@@ -1,0 +1,16 @@
+[package]
+name = "freebuff"
+version = "0.2.39"
+edition = "2024"
+description = "Rust rewrite of the Freebuff CLI"
+license = "MIT"
+
+[lib]
+name = "freebuff"
+path = "src/lib.rs"
+
+[[bin]]
+name = "freebuff"
+path = "src/main.rs"
+
+[dependencies]
