@@ -163,6 +163,24 @@ impl AgentTemplate {
         self.bool_or_false("spawnableAgentsInSystemPrompt")
     }
 
+    pub fn max_output_tokens(&self) -> Option<u64> {
+        self.raw.get("maxOutputTokens").and_then(Value::as_u64)
+    }
+
+    pub fn reasoning_options(&self) -> Option<Value> {
+        self.raw
+            .get("reasoningOptions")
+            .filter(|value| !value.is_null())
+            .cloned()
+    }
+
+    pub fn provider_options(&self) -> Option<Value> {
+        self.raw
+            .get("providerOptions")
+            .filter(|value| !value.is_null())
+            .cloned()
+    }
+
     pub fn compact_context_max_length(&self) -> Option<usize> {
         self.raw
             .get("compactContext")
