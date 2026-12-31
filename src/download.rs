@@ -434,16 +434,6 @@ pub fn get_text<E: Fn(&str) -> Option<String>>(
     block_on(get_text_async(url, config, get_env))
 }
 
-/// POST a JSON body and read a small text response (login endpoints).
-pub fn post_json<E: Fn(&str) -> Option<String>>(
-    url: &str,
-    body: &serde_json::Value,
-    config: &ClientConfig,
-    get_env: &E,
-) -> Result<(u16, String), DownloadError> {
-    block_on(post_json_async(url, body, config, get_env))
-}
-
 /// Send an authenticated JSON request without following redirects.
 pub fn api_json_request<E: Fn(&str) -> Option<String>>(
     method: &str,

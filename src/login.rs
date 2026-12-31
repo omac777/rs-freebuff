@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::config::Config;
-use crate::download::{ClientConfig, get_text, get_text_async, post_json, post_json_async};
+use crate::download::{ClientConfig, get_text_async, post_json_async};
 
 pub const DEFAULT_FREEBUFF_WEB_URL: &str = "https://freebuff.com";
 pub const POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -222,46 +222,7 @@ fn trim_base(base_url: &str) -> &str {
     base_url.trim_end_matches('/')
 }
 
-pub fn generate_login_url<E: Fn(&str) -> Option<String>>(
-    base_url: &str,
-    fingerprint_id: &str,
-    client: &ClientConfig,
-    get_env: &E,
-    cli_flow_id: Option<&str>,
-) -> Result<LoginUrl, LoginError> {
-    let url = format!("{}/api/auth/cli/code", trim_base(base_url));
-    let body = json!({ "fingerprintId": fingerprint_id });
-    let (status, text) = post_json(&url, &body, client, get_env)
-        .map_err(|error| LoginError::Http(error.to_string()))?;
-    if status != 200 {
-        return Err(LoginError::LoginUrlStatus(status));
-    }
-    let value: Value = serde_json::from_str(&text).map_err(|_| LoginError::LoginUrl)?;
-    let login_url = value
-        .get("loginUrl")
-        .and_then(Value::as_str)
-        .ok_or(LoginError::LoginUrl)?;
-    let fingerprint_hash = value
-        .get("fingerprintHash")
-        .and_then(Value::as_str)
-        .ok_or(LoginError::LoginUrl)?;
-    let expires_at = value
-        .get("expiresAt")
-        .and_then(Value::as_str)
-        .ok_or(LoginError::LoginUrl)?;
-    let login_url = match cli_flow_id {
-        Some(flow_id) => with_cli_login_flow(login_url, flow_id),
-        None => login_url.to_string(),
-    };
-    Ok(LoginUrl {
-        login_url,
-        fingerprint_hash: fingerprint_hash.to_string(),
-        expires_at: expires_at.to_string(),
-    })
-}
-
-/// Async generate a login URL using the async download client.
-pub async fn generate_login_url_async<E: Fn(&str) -> Option<String>>(
+pub async fn generate_login_url<E: Fn(&str) -> Option<String>>(
     base_url: &str,
     fingerprint_id: &str,
     client: &ClientConfig,
@@ -315,52 +276,10 @@ pub fn status_url(
     url.to_string()
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn poll_login_status<E, S>(
-    base_url: &str,
-    fingerprint_id: &str,
-    fingerprint_hash: &str,
-    expires_at: &str,
-    client: &ClientConfig,
-    get_env: &E,
-    interval: Duration,
-    timeout: Duration,
-    mut sleep: S,
-    mut should_continue: impl FnMut() -> bool,
-) -> PollResult
-where
-    E: Fn(&str) -> Option<String>,
-    S: FnMut(Duration),
-{
-    let start = Instant::now();
-    let mut attempts = 0u32;
-    loop {
-        if !should_continue() {
-            return PollResult::Aborted;
-        }
-        if start.elapsed() >= timeout {
-            return PollResult::Timeout;
-        }
-        attempts += 1;
-        let url = status_url(base_url, fingerprint_id, fingerprint_hash, expires_at);
-        if let Ok((200, body)) = get_text(&url, client, get_env)
-            && let Ok(value) = serde_json::from_str::<Value>(&body)
-            && let Some(user) = value.get("user")
-            && user.is_object()
-        {
-            return PollResult::Success {
-                user: user.clone(),
-                attempts,
-            };
-        }
-        sleep(interval);
-    }
-}
-
 /// Async poll the login status endpoint until it succeeds, times out, or is
 /// stopped. Uses Tokio sleep between attempts.
 #[allow(clippy::too_many_arguments)]
-pub async fn poll_login_status_async<E>(
+pub async fn poll_login_status<E>(
     base_url: &str,
     fingerprint_id: &str,
     fingerprint_hash: &str,
@@ -485,17 +404,15 @@ pub fn read_auth_token(config: &Config) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-pub fn run_plain_login<E, S>(
+pub async fn run_plain_login<E>(
     config: &Config,
     base_url: &str,
     client: &ClientConfig,
     get_env: &E,
     fingerprint_id: &str,
-    mut sleep: S,
 ) -> Result<LoginOutcome, LoginError>
 where
     E: Fn(&str) -> Option<String>,
-    S: FnMut(Duration),
 {
     println!();
     println!("Freebuff Login");
@@ -508,7 +425,8 @@ where
         client,
         get_env,
         Some(&random_uuid_v4()),
-    )?;
+    )
+    .await?;
 
     println!();
     println!("Open this URL in your browser to log in:");
@@ -528,9 +446,9 @@ where
         get_env,
         POLL_INTERVAL,
         POLL_TIMEOUT,
-        &mut sleep,
         || true,
-    );
+    )
+    .await;
 
     match result {
         PollResult::Success { user, .. } => {
@@ -666,8 +584,8 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn poll_returns_aborted_when_caller_stops() {
+    #[tokio::test]
+    async fn poll_returns_aborted_when_caller_stops() {
         let client = ClientConfig::default();
         let env = |_name: &str| None;
         let result = poll_login_status(
@@ -679,9 +597,9 @@ mod tests {
             &env,
             Duration::from_secs(0),
             Duration::from_secs(60),
-            |_| {},
             || false,
-        );
+        )
+        .await;
         assert_eq!(result, PollResult::Aborted);
     }
 }

@@ -8,7 +8,6 @@
 use std::io::{self, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use crossterm::cursor::{Hide, MoveTo, Show};
@@ -179,7 +178,7 @@ fn is_copy_key(code: KeyCode, modifiers: KeyModifiers) -> bool {
 
 /// Run the interactive login screen. Returns when login succeeds, the code
 /// times out (after the user closes the screen), or the user cancels.
-pub fn run_normal_login<E>(
+pub async fn run_normal_login<E>(
     config: &Config,
     base_url: &str,
     client: &ClientConfig,
@@ -255,7 +254,7 @@ where
                         let poll_client = client.clone();
                         let poll_env = Arc::clone(&env);
                         let poll_cancel = Arc::clone(&cancel);
-                        thread::spawn(move || {
+                        tokio::spawn(async move {
                             let result = poll_login_status(
                                 &poll_base,
                                 &poll_fp,
@@ -265,9 +264,9 @@ where
                                 &*poll_env,
                                 POLL_INTERVAL,
                                 POLL_TIMEOUT,
-                                thread::sleep,
                                 || !poll_cancel.load(Ordering::SeqCst),
-                            );
+                            )
+                            .await;
                             let _ = poll_tx.send(WorkerEvent::Poll(result));
                         });
                     }
@@ -318,14 +317,16 @@ where
                 let gen_client = client.clone();
                 let gen_env = Arc::clone(&env);
                 let flow_id = random_uuid_v4();
-                thread::spawn(move || {
+                tokio::spawn(async move {
                     match generate_login_url(
                         &gen_base,
                         &gen_fp,
                         &gen_client,
                         &*gen_env,
                         Some(&flow_id),
-                    ) {
+                    )
+                    .await
+                    {
                         Ok(login) => {
                             let _ = gen_tx.send(WorkerEvent::LoginReady(login));
                         }

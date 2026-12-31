@@ -25,6 +25,15 @@ use freebuff::version::compare_versions;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Temporary top-level runtime boundary for async CLI entry paths.
+fn run_on_runtime<F: std::future::Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime")
+        .block_on(future)
+}
+
 fn main() -> ExitCode {
     let raw_args: Vec<String> = env::args().skip(1).collect();
 
@@ -127,14 +136,13 @@ fn run_login_cli() -> ExitCode {
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_FREEBUFF_WEB_URL.to_string());
     let fingerprint_id = compute_fingerprint_id();
-    match run_plain_login(
+    match run_on_runtime(run_plain_login(
         &config,
         &base_url,
         &client,
         &get_env,
         &fingerprint_id,
-        std::thread::sleep,
-    ) {
+    )) {
         Ok(LoginOutcome::Success) => ExitCode::SUCCESS,
         Ok(LoginOutcome::Timeout) => {
             eprintln!("Login timed out. Please try again.");
@@ -222,14 +230,14 @@ fn run_agent(raw_args: &[String]) -> Result<std::process::ExitStatus, Box<dyn st
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_FREEBUFF_WEB_URL.to_string());
         let fingerprint_id = compute_fingerprint_id();
-        match run_normal_login(
+        match run_on_runtime(run_normal_login(
             &config,
             &base_url,
             &client,
             |name: &str| env::var(name).ok(),
             &fingerprint_id,
             false,
-        ) {
+        )) {
             Ok(LoginOutcome::Success) => {}
             Ok(LoginOutcome::Timeout) => {
                 return Err("Login timed out. Please try again.".into());
