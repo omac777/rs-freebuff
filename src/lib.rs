@@ -24,6 +24,8 @@ pub mod checksum;
 pub mod clipboard;
 pub mod compact_id;
 pub mod compaction;
+pub mod conversation_summary;
+pub mod compaction_summary;
 pub mod compaction_working_set;
 pub mod compact_history;
 pub mod config;
