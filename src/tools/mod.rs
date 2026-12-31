@@ -28,6 +28,8 @@ use std::sync::Mutex;
 
 use serde_json::{Map, Value, json};
 
+use crate::agent_template::AgentTemplate;
+
 /// All native tool names, matching `toolNames` in
 /// `common/src/tools/constants.ts`.
 pub const NATIVE_TOOL_NAMES: [&str; 40] = [
@@ -105,6 +107,24 @@ pub enum ToolOutputPart {
     Media { data: String, media_type: String },
 }
 
+/// Subagent execution wired into tool dispatch: the loop to run children with,
+/// live cap state, and the shared sink for lifecycle events.
+pub struct SpawnRuntime {
+    pub runner: Box<dyn spawn_agents::SubagentLoop + Send>,
+    pub state: spawn_agents::SpawnRuntimeState,
+    pub event_sink: std::sync::Arc<Mutex<Vec<Value>>>,
+}
+
+impl std::fmt::Debug for SpawnRuntime {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SpawnRuntime")
+            .field("state", &self.state)
+            .field("pending_events", &self.event_sink.lock().map(|sink| sink.len()).ok())
+            .finish()
+    }
+}
+
 #[derive(Debug)]
 pub struct ToolExecutor {
     pub project_root: PathBuf,
@@ -112,6 +132,8 @@ pub struct ToolExecutor {
     pub file_context: FileTreeContext,
     pub run_id: String,
     pub agent_registry: AgentTemplateRegistry,
+    pub root_only_spawning: bool,
+    spawn_runtime: Option<Mutex<SpawnRuntime>>,
     proposed: Mutex<propose::ProposedContentStore>,
 }
 
@@ -123,8 +145,30 @@ impl ToolExecutor {
             file_context: FileTreeContext::default(),
             run_id: "run".to_string(),
             agent_registry: AgentTemplateRegistry::from_process_env(),
+            root_only_spawning: false,
+            spawn_runtime: None,
             proposed: Mutex::new(propose::ProposedContentStore::default()),
         }
+    }
+
+    /// Wire in subagent execution so `spawn_agents` and `spawn_agent_inline`
+    /// run through the tool dispatch. Events are pushed into `event_sink`.
+    pub fn with_spawn_runtime(
+        mut self,
+        runner: Box<dyn spawn_agents::SubagentLoop + Send>,
+        event_sink: std::sync::Arc<Mutex<Vec<Value>>>,
+    ) -> Self {
+        self.spawn_runtime = Some(Mutex::new(SpawnRuntime {
+            runner,
+            state: spawn_agents::SpawnRuntimeState::new(),
+            event_sink,
+        }));
+        self
+    }
+
+    pub fn with_root_only_spawning(mut self, root_only_spawning: bool) -> Self {
+        self.root_only_spawning = root_only_spawning;
+        self
     }
 
     pub fn with_windowed_file_reads(mut self, windowed: bool) -> Self {
@@ -252,6 +296,14 @@ impl ToolExecutor {
                         }
                     };
                 }
+                if let Some(result) = self.execute_spawn_tool(state, name, &input, tool_names) {
+                    return match result {
+                        Ok(parts) => parts,
+                        Err(error) => {
+                            vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))]
+                        }
+                    };
+                }
                 if let Some(result) = web::execute_web_tool(web, name, &input) {
                     return match result {
                         Ok(parts) => parts,
@@ -264,6 +316,116 @@ impl ToolExecutor {
             }
             Err(error) => vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))],
         }
+    }
+    /// Dispatch a spawn tool when a spawn runtime is configured.
+    fn execute_spawn_tool(
+        &self,
+        state: &mut AgentState,
+        name: &str,
+        input: &Value,
+        tool_names: &[String],
+    ) -> Option<Result<Vec<ToolOutputPart>, ToolError>> {
+        if !matches!(name, "spawn_agents" | "spawn_agent_inline") {
+            return None;
+        }
+        let runtime = self.spawn_runtime.as_ref()?;
+        let mut runtime = runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let SpawnRuntime {
+            runner,
+            state: spawn_state,
+            event_sink,
+        } = &mut *runtime;
+        let parent_template = state
+            .agent_type
+            .as_deref()
+            .and_then(|agent_type| {
+                self.agent_registry
+                    .get_agent_template(agent_type)
+                    .ok()
+                    .flatten()
+            })
+            .unwrap_or_else(|| {
+                AgentTemplate::new(json!({"id": state.agent_type.clone().unwrap_or_default()}))
+            });
+        let parent_tools = self.parent_function_tools(state, tool_names);
+        let current_assistant_messages = crate::agent_output::get_last_assistant_turn_messages(&state.message_history);
+        let parent_system_prompt = (!state.system_prompt.is_empty()).then(|| state.system_prompt.clone());
+        let user_input_id = state
+            .run_id
+            .clone()
+            .unwrap_or_else(|| self.run_id.clone());
+        let mut write = |event: Value| {
+            if let Ok(mut sink) = event_sink.lock() {
+                sink.push(event);
+            }
+        };
+        if name == "spawn_agents" {
+            let parts = spawn_agents::handle_spawn_agents(spawn_agents::SpawnAgentsRequest {
+                input,
+                parent_agent_state: state,
+                parent_template: &parent_template,
+                current_assistant_messages: &current_assistant_messages,
+                registry: &self.agent_registry,
+                runner: &mut **runner,
+                spawn_state,
+                write_to_client: &mut write,
+                root_only_spawning: self.root_only_spawning,
+                user_input_id: &user_input_id,
+                parent_system_prompt: parent_system_prompt.as_deref(),
+                parent_tools: &parent_tools,
+            });
+            Some(Ok(parts))
+        } else {
+            Some(spawn_agents::handle_spawn_agent_inline(
+                spawn_agents::SpawnAgentInlineRequest {
+                    input,
+                    tool_call_id: "",
+                    parent_agent_state: state,
+                    parent_template: &parent_template,
+                    current_assistant_messages: &current_assistant_messages,
+                    registry: &self.agent_registry,
+                    runner: &mut **runner,
+                    write_to_client: &mut write,
+                    root_only_spawning: self.root_only_spawning,
+                    user_input_id: &user_input_id,
+                    parent_system_prompt: parent_system_prompt.as_deref().unwrap_or(""),
+                    parent_tools: &parent_tools,
+                },
+            ))
+        }
+    }
+
+    fn parent_function_tools(&self, state: &AgentState, tool_names: &[String]) -> Vec<crate::agent_stream::FunctionTool> {
+        let all = all_tool_definitions();
+        tool_names
+            .iter()
+            .filter_map(|tool_name| {
+                if let Some(definition) = state.tool_definitions.get(tool_name) {
+                    return Some(crate::agent_stream::FunctionTool::new(
+                        tool_name,
+                        definition
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                        definition
+                            .get("inputSchema")
+                            .cloned()
+                            .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+                    ));
+                }
+                all.iter()
+                    .find(|tool| &tool.name == tool_name)
+                    .map(|tool| {
+                        crate::agent_stream::FunctionTool::new(
+                            &tool.name,
+                            &tool.description,
+                            tool.parameters.clone(),
+                        )
+                    })
+            })
+            .collect()
     }
 }
 
