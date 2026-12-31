@@ -23,6 +23,7 @@ pub mod turn_kpis;
 pub mod turn_review;
 pub mod checksum;
 pub mod clipboard;
+pub mod code_map;
 pub mod client_tools;
 pub mod compact_id;
 pub mod compaction;
