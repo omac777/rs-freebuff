@@ -38,6 +38,7 @@ pub mod freebuff_session_display;
 pub mod freebuff_session_identity;
 pub mod freebuff_referral_cache;
 pub mod freebuff_session_api;
+pub mod freebuff_session_wire;
 pub mod terminal_safe_text;
 pub mod model_request;
 pub mod project_profile;
