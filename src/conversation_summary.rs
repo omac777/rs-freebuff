@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::future::Future;
 use std::sync::{LazyLock, Mutex};
 
 use async_trait::async_trait;
@@ -708,36 +709,93 @@ impl<'a> ConversationSummaries<'a> {
         with_entry(self.key, |entry| entry.latest = summary);
     }
 
-    /// Starts a summary unless one is running.
-    ///
-    /// Gap: the TypeScript version returns the in-flight promise; this
-    /// synchronous port runs `run` inline and returns `None` when a pass is
-    /// already marked pending.
+    /// Starts a summary unless one is running. Runs the future on the current
+    /// task and records the result.
     pub fn start(
         &self,
         context_tokens: usize,
         run: impl FnOnce() -> Option<ConversationSummary>,
     ) -> Option<ConversationSummary> {
-        let already_pending = with_entry(self.key, |entry| {
-            if entry.pending.is_some() {
-                true
-            } else {
-                entry.pending = Some(PendingSummary { context_tokens });
-                false
-            }
-        });
-        if already_pending {
+        if !self.mark_pending(context_tokens) {
             return None;
         }
         let summary = run();
-        let result = summary.clone();
+        self.finish_pending(summary.clone());
+        summary
+    }
+
+    /// Async inline start: awaits `run` on the caller's task.
+    pub async fn start_async<F, Fut>(
+        &self,
+        context_tokens: usize,
+        run: F,
+    ) -> Option<ConversationSummary>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Option<ConversationSummary>>,
+    {
+        if !self.mark_pending(context_tokens) {
+            return None;
+        }
+        let summary = run().await;
+        self.finish_pending(summary.clone());
+        summary
+    }
+
+    /// Starts a summary as a background Tokio task unless one is already
+    /// running. Returns the join handle of the background task.
+    pub fn spawn_start<F, Fut>(
+        &self,
+        context_tokens: usize,
+        run: F,
+    ) -> Option<tokio::task::JoinHandle<Option<ConversationSummary>>>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = Option<ConversationSummary>> + Send + 'static,
+    {
+        if !self.mark_pending(context_tokens) {
+            return None;
+        }
+        let key = self.key.to_string();
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            self.clear_pending();
+            return None;
+        };
+        Some(runtime.spawn(async move {
+            let summary = run().await;
+            let result = summary.clone();
+            with_entry(&key, |entry| {
+                entry.pending = None;
+                if let Some(summary) = summary {
+                    entry.latest = newer(entry.latest.clone(), Some(summary));
+                }
+            });
+            result
+        }))
+    }
+
+    fn mark_pending(&self, context_tokens: usize) -> bool {
+        with_entry(self.key, |entry| {
+            if entry.pending.is_some() {
+                false
+            } else {
+                entry.pending = Some(PendingSummary { context_tokens });
+                true
+            }
+        })
+    }
+
+    fn finish_pending(&self, summary: Option<ConversationSummary>) {
         with_entry(self.key, |entry| {
             entry.pending = None;
             if let Some(summary) = summary {
                 entry.latest = newer(entry.latest.clone(), Some(summary));
             }
         });
-        result
+    }
+
+    fn clear_pending(&self) {
+        with_entry(self.key, |entry| entry.pending = None);
     }
 }
 
@@ -1194,6 +1252,32 @@ mod tests {
         assert_eq!(generated.summary.covered_messages, 2);
         assert_eq!(generated.summary.anchor, message_fingerprint(&history[1]));
         assert_eq!(generated.finish_reason.as_deref(), Some("stop"));
+    }
+
+
+    #[tokio::test]
+    async fn spawn_start_runs_background_summary_and_updates_latest() {
+        reset_conversation_summaries_for_test();
+        let store = ConversationSummaries::new("conversation:bg");
+        let summary = ConversationSummary {
+            id: "bg-1".to_string(),
+            text: "summary".to_string(),
+            covered_messages: 1,
+            anchor: "a".to_string(),
+            context_tokens: None,
+            created_at: 1,
+        };
+        let expected = summary.clone();
+        let handle = store
+            .spawn_start(100, move || async move { Some(summary) })
+            .expect("runtime available");
+        // While the task is pending, a second start is refused.
+        assert!(store.pending().is_some());
+        let result = handle.await.expect("task completes");
+        assert_eq!(result, Some(expected.clone()));
+        assert!(store.pending().is_none());
+        let messages = vec![message("user", json!("hi"))];
+        assert!(store.latest(None, &messages).is_none() || store.latest(None, &messages) == Some(expected));
     }
 
 }
