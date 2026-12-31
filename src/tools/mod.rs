@@ -134,6 +134,7 @@ pub struct ToolExecutor {
     pub agent_registry: AgentTemplateRegistry,
     pub root_only_spawning: bool,
     spawn_runtime: Option<Mutex<SpawnRuntime>>,
+    find_files_runtime: Option<Mutex<crate::find_files::FindFilesRuntime>>,
     proposed: Mutex<propose::ProposedContentStore>,
 }
 
@@ -147,6 +148,7 @@ impl ToolExecutor {
             agent_registry: AgentTemplateRegistry::from_process_env(),
             root_only_spawning: false,
             spawn_runtime: None,
+            find_files_runtime: None,
             proposed: Mutex::new(propose::ProposedContentStore::default()),
         }
     }
@@ -162,6 +164,24 @@ impl ToolExecutor {
             runner,
             state: spawn_agents::SpawnRuntimeState::new(),
             event_sink,
+        }));
+        self
+    }
+
+    /// Wire in `find_files`: the project file context, a model provider, and
+    /// the client file-loading callback.
+    pub fn with_find_files_runtime(
+        mut self,
+        file_context: crate::file_context::ProjectFileContext,
+        metadata: crate::find_files::FindFilesMetadata,
+        llm: Box<dyn crate::find_files::FindFilesLlm>,
+        client: Box<dyn crate::find_files::RequestFilesClient>,
+    ) -> Self {
+        self.find_files_runtime = Some(Mutex::new(crate::find_files::FindFilesRuntime {
+            file_context,
+            metadata,
+            llm,
+            client,
         }));
         self
     }
@@ -263,6 +283,14 @@ impl ToolExecutor {
                 Err(error) => vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))],
             };
         }
+        if name == "find_files"
+            && let Some(result) = self.execute_find_files(state, &input).await
+        {
+            return match result {
+                Ok(parts) => parts,
+                Err(error) => vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))],
+            };
+        }
         match self.execute_local(name, &input) {
             Ok(parts) => parts,
             Err(error) if error.message.starts_with("Unknown tool:") => {
@@ -312,6 +340,14 @@ impl ToolExecutor {
                 Err(error) => vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))],
             };
         }
+        if name == "find_files"
+            && let Some(result) = self.execute_find_files(state, &input).await
+        {
+            return match result {
+                Ok(parts) => parts,
+                Err(error) => vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))],
+            };
+        }
         match self.execute_local(name, &input) {
             Ok(parts) => parts,
             Err(error) if error.message.starts_with("Unknown tool:") => {
@@ -350,6 +386,38 @@ impl ToolExecutor {
             Err(error) => vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))],
         }
     }
+    /// Dispatch `find_files` when a find-files runtime is configured.
+    #[allow(clippy::await_holding_lock)]
+    async fn execute_find_files(
+        &self,
+        state: &AgentState,
+        input: &Value,
+    ) -> Option<Result<Vec<ToolOutputPart>, ToolError>> {
+        let runtime = self.find_files_runtime.as_ref()?;
+        let mut runtime = runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let crate::find_files::FindFilesRuntime {
+            file_context,
+            metadata,
+            llm,
+            client,
+        } = &mut *runtime;
+        Some(
+            crate::find_files::handle_find_files(
+                input,
+                crate::find_files::HandleFindFilesParams {
+                    messages: &state.message_history,
+                    file_context,
+                    metadata: metadata.clone(),
+                    llm: llm.as_mut(),
+                    client: client.as_mut(),
+                },
+            )
+            .await,
+        )
+    }
+
     /// Dispatch a spawn tool when a spawn runtime is configured.
     #[allow(clippy::await_holding_lock)]
     async fn execute_spawn_tool(
@@ -644,6 +712,21 @@ pub fn build_tool_set(
 pub fn tool_definitions() -> Vec<FunctionTool> {
     vec![
         FunctionTool::new(
+            "find_files",
+            FIND_FILES_DESCRIPTION,
+            json!({
+                "type": "object",
+                "properties": {
+                    "prompt": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "A brief natural language description of the files or the name of a function or class you are looking for. It's also helpful to mention a directory or two to look within."
+                    }
+                },
+                "required": ["prompt"]
+            }),
+        ),
+        FunctionTool::new(
             "read_files",
             READ_FILES_DESCRIPTION,
             json!({
@@ -896,6 +979,8 @@ pub fn tool_definitions() -> Vec<FunctionTool> {
         ),
     ]
 }
+
+pub const FIND_FILES_DESCRIPTION: &str = "Example:\n<find_files_params_example>\n{\n  \"prompt\": \"The implementation of function foo\"\n}\n</find_files_params_example>\n\nPurpose: Better fulfill the user request by reading files which could contain information relevant to the user's request.\nUse cases:\n- If you are calling a function or creating a class and want to know how it works, use this tool to get the implementation.\n- If you need to understand a section of the codebase, read more files in that directory or subdirectories.\n- Some requests require a broad understanding of multiple parts of the codebase. Consider using find_files to gain more context before making changes.\n\nDon't use this tool if:\n- You already know the exact path of the file(s) you are looking for — in this case, use read_files.\n- You already read the files you need in context.\n- You know the name of the file you need. Instead use run_terminal_command with `find -name` (or `dir /s /b` or `Get-ChildItem -Recurse -Filter`)\n\nThis tool is not guaranteed to find the correct file. In general, prefer using read_files instead of find_files.";
 
 pub const READ_URL_DESCRIPTION: &str = "Read the text of a web page. Use it instead of curl.";
 

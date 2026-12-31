@@ -40,6 +40,7 @@ pub mod doctor;
 pub mod doctor_network;
 pub mod doctor_system;
 pub mod file_context;
+pub mod find_files;
 pub mod file_edit_loop;
 pub mod format_value;
 pub mod setup_import;
