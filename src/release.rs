@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::download::{ClientConfig, get_text};
+use crate::download::{ClientConfig, get_text_async};
 use crate::origin::{is_sha256_hex, is_strict_release_version};
 use crate::target::{archive_file_name, binary_file_name, is_known_target};
 
@@ -135,14 +135,14 @@ pub fn registry_url(package_name: &str, version_or_tag: &str) -> String {
     )
 }
 
-pub fn fetch_registry_release<E: Fn(&str) -> Option<String>>(
+pub async fn fetch_registry_release<E: Fn(&str) -> Option<String>>(
     package_name: &str,
     version_or_tag: &str,
     config: &ClientConfig,
     get_env: &E,
 ) -> Option<RegistryRelease> {
     let url = registry_url(package_name, version_or_tag);
-    let (status, body) = get_text(&url, config, get_env).ok()?;
+    let (status, body) = get_text_async(&url, config, get_env).await.ok()?;
     if status != 200 {
         return None;
     }
@@ -168,7 +168,7 @@ pub fn select_local_checksums(
     None
 }
 
-pub fn resolve_binary_checksums<E: Fn(&str) -> Option<String>>(
+pub async fn resolve_binary_checksums<E: Fn(&str) -> Option<String>>(
     package_name: &str,
     version: &str,
     provided: Option<&BinaryChecksums>,
@@ -180,7 +180,7 @@ pub fn resolve_binary_checksums<E: Fn(&str) -> Option<String>>(
     if let Some(local) = select_local_checksums(version, provided, wrapper_version, own) {
         return Some(local);
     }
-    let release = fetch_registry_release(package_name, version, config, get_env)?;
+    let release = fetch_registry_release(package_name, version, config, get_env).await?;
     release.binary_checksums
 }
 

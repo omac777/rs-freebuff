@@ -9,7 +9,6 @@
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::thread;
 use std::time::Duration;
 
 use crate::config::Config;
@@ -49,7 +48,7 @@ pub fn should_download_update(current_version: Option<&str>, latest_version: &st
 
 /// Check the registry and stage a newer release. Returns the staged binary
 /// when it is ready and the session is still running. Progress is silent.
-pub fn check_for_updates<E>(
+pub async fn check_for_updates<E>(
     ctx: &UpdateContext,
     get_env: &E,
     check_delay: Duration,
@@ -62,7 +61,7 @@ where
         return None;
     }
     if !check_delay.is_zero() {
-        thread::sleep(check_delay);
+        tokio::time::sleep(check_delay).await;
     }
     if !session_running.load(Ordering::SeqCst) {
         return None;
@@ -73,7 +72,8 @@ where
         "latest",
         &ctx.client,
         get_env,
-    )?;
+    )
+    .await?;
     if !session_running.load(Ordering::SeqCst) {
         return None;
     }
@@ -106,7 +106,7 @@ where
         own_checksums: ctx.own_checksums.as_ref(),
         quiet: true,
     };
-    match stage_binary(&request, get_env, |_progress| {}) {
+    match stage_binary(&request, get_env, |_progress| {}).await {
         Ok(staged) => {
             if !session_running.load(Ordering::SeqCst) {
                 let _ = fs::remove_dir_all(&ctx.config.temp_download_dir);
@@ -135,9 +135,10 @@ pub fn spawn_background_update(
         return None;
     }
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
+    tokio::spawn(async move {
         let get_env = |name: &str| std::env::var(name).ok();
-        if let Some(staged) = check_for_updates(&ctx, &get_env, check_delay, &session_running)
+        if let Some(staged) =
+            check_for_updates(&ctx, &get_env, check_delay, &session_running).await
             && session_running.load(Ordering::SeqCst)
         {
             let _ = tx.send(staged);
@@ -181,12 +182,12 @@ mod tests {
         assert!(!should_download_update(Some("1.1.0"), "1.0.0"));
     }
 
-    #[test]
-    fn stopped_session_skips_check_before_network() {
+    #[tokio::test]
+    async fn stopped_session_skips_check_before_network() {
         let (ctx, _config) = context(false);
         let stopped = AtomicBool::new(false);
         let env = |_name: &str| None;
-        let result = check_for_updates(&ctx, &env, Duration::from_secs(0), &stopped);
+        let result = check_for_updates(&ctx, &env, Duration::from_secs(0), &stopped).await;
         assert!(result.is_none());
     }
 

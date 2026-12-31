@@ -417,23 +417,6 @@ pub async fn web_api_post_async(
     Ok((status, text))
 }
 
-/// Fetch a small text response (registry metadata) with the same redirect
-/// and proxy policy as downloads.
-/// Send an authenticated JSON request without following redirects. Used by
-/// the account setup-import endpoints. A 3xx response is returned as its
-/// status so callers treat it as a failure, matching `redirect: 'error'`.
-/// POST a JSON body to the Codebuff web API. Sends both auth headers and
-/// never follows redirects, matching `/api/v1/*` calls.
-/// Fetch a small text response (registry metadata) with the same redirect
-/// and proxy policy as downloads.
-pub fn get_text<E: Fn(&str) -> Option<String>>(
-    url: &str,
-    config: &ClientConfig,
-    get_env: &E,
-) -> Result<(u16, String), DownloadError> {
-    block_on(get_text_async(url, config, get_env))
-}
-
 /// Send an authenticated JSON request without following redirects.
 pub fn api_json_request<E: Fn(&str) -> Option<String>>(
     method: &str,
@@ -728,29 +711,6 @@ where
         resumed_from,
         response_url,
     })
-}
-
-/// Sync wrapper around [`download_file_async`] for existing callers.
-pub fn download_file<E, F>(
-    url: &str,
-    destination: &Path,
-    config: &ClientConfig,
-    headers: &[(&str, &str)],
-    get_env: &E,
-    on_progress: F,
-) -> Result<DownloadResult, DownloadError>
-where
-    E: Fn(&str) -> Option<String>,
-    F: FnMut(Progress),
-{
-    block_on(download_file_async(
-        url,
-        destination,
-        config,
-        headers,
-        get_env,
-        on_progress,
-    ))
 }
 
 pub fn with_retries<T>(

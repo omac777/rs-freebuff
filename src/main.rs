@@ -27,7 +27,8 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Temporary top-level runtime boundary for async CLI entry paths.
 fn run_on_runtime<F: std::future::Future>(future: F) -> F::Output {
-    tokio::runtime::Builder::new_current_thread()
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()
         .expect("tokio runtime")
@@ -39,7 +40,7 @@ fn main() -> ExitCode {
 
     // `doctor` takes its own flags and must run before the normal parser.
     if raw_args.first().map(String::as_str) == Some("doctor") {
-        return run_doctor_cli(&raw_args[1..]);
+        return run_on_runtime(run_doctor_cli(&raw_args[1..]));
     }
 
     let args = match parse_args(raw_args.iter().cloned()) {
@@ -62,11 +63,11 @@ fn main() -> ExitCode {
 
     match args.command {
         Some(CliCommand::Login) => {
-            return run_login_cli();
+            return run_on_runtime(run_login_cli());
         }
         Some(CliCommand::Doctor) => {
             // Already handled above; keep this arm for completeness.
-            return run_doctor_cli(&[]);
+            return run_on_runtime(run_doctor_cli(&[]));
         }
         Some(CliCommand::Import) => {
             return run_import_command();
@@ -74,7 +75,7 @@ fn main() -> ExitCode {
         None => {}
     }
 
-    match run_agent(&raw_args) {
+    match run_on_runtime(run_agent(&raw_args)) {
         Ok(status) => ExitCode::from(status.code().unwrap_or(1).clamp(0, 255) as u8),
         Err(error) => {
             eprintln!("{error}");
@@ -109,7 +110,7 @@ fn run_import_command() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run_login_cli() -> ExitCode {
+async fn run_login_cli() -> ExitCode {
     let Ok((platform, _arch)) = platform_and_arch() else {
         eprintln!("Unsupported platform: {} {}", env::consts::OS, env::consts::ARCH);
         return ExitCode::from(1);
@@ -136,13 +137,15 @@ fn run_login_cli() -> ExitCode {
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_FREEBUFF_WEB_URL.to_string());
     let fingerprint_id = compute_fingerprint_id();
-    match run_on_runtime(run_plain_login(
+    match run_plain_login(
         &config,
         &base_url,
         &client,
         &get_env,
         &fingerprint_id,
-    )) {
+    )
+    .await
+    {
         Ok(LoginOutcome::Success) => ExitCode::SUCCESS,
         Ok(LoginOutcome::Timeout) => {
             eprintln!("Login timed out. Please try again.");
@@ -167,7 +170,7 @@ fn platform_and_arch() -> Result<(&'static str, &'static str), String> {
     Ok((platform, arch))
 }
 
-fn run_agent(raw_args: &[String]) -> Result<std::process::ExitStatus, Box<dyn std::error::Error>> {
+async fn run_agent(raw_args: &[String]) -> Result<std::process::ExitStatus, Box<dyn std::error::Error>> {
     let (platform, arch) = platform_and_arch()?;
     let get_env = |name: &str| env::var(name).ok();
     let Some(home_dir) = home_dir_from_env(get_env) else {
@@ -214,7 +217,7 @@ fn run_agent(raw_args: &[String]) -> Result<std::process::ExitStatus, Box<dyn st
         installed_version.as_deref(),
     );
 
-    ensure_binary_ready(&context, &get_env, print_progress)?;
+    ensure_binary_ready(&context, &get_env, print_progress).await?;
     eprintln!();
 
     // Normal login gate, as the reference TUI shows its modal when no login
@@ -230,14 +233,16 @@ fn run_agent(raw_args: &[String]) -> Result<std::process::ExitStatus, Box<dyn st
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_FREEBUFF_WEB_URL.to_string());
         let fingerprint_id = compute_fingerprint_id();
-        match run_on_runtime(run_normal_login(
+        match run_normal_login(
             &config,
             &base_url,
             &client,
             |name: &str| env::var(name).ok(),
             &fingerprint_id,
             false,
-        )) {
+        )
+        .await
+        {
             Ok(LoginOutcome::Success) => {}
             Ok(LoginOutcome::Timeout) => {
                 return Err("Login timed out. Please try again.".into());
@@ -249,11 +254,11 @@ fn run_agent(raw_args: &[String]) -> Result<std::process::ExitStatus, Box<dyn st
         }
     }
 
-    let status = handle_exit(&context, raw_args, &get_env, print_progress)?;
+    let status = handle_exit(&context, raw_args, &get_env, print_progress).await?;
     Ok(status)
 }
 
-fn run_doctor_cli(args: &[String]) -> ExitCode {
+async fn run_doctor_cli(args: &[String]) -> ExitCode {
     let options = match parse_doctor_args(args) {
         DoctorArgs::Help => {
             print!("{}", doctor_help(DEFAULT_PACKAGE_NAME));
@@ -309,7 +314,8 @@ fn run_doctor_cli(args: &[String]) -> ExitCode {
         &options,
         &client,
         &get_env,
-    );
+    )
+    .await;
     print!("{}", format_report(&report, &options, DEFAULT_PACKAGE_NAME));
 
     let has_error = report

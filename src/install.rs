@@ -16,7 +16,7 @@ use crate::checksum::verify_file_sha256;
 use crate::config::Config;
 use crate::display::partial_archive_path;
 use crate::download::{
-    ClientConfig, DownloadError, Progress, default_base_delay, download_file,
+    ClientConfig, DownloadError, Progress, default_base_delay, download_file_async,
 };
 use crate::metadata::{Metadata, write_metadata};
 use crate::origin::{is_strict_release_version, resolve_download_origin};
@@ -95,7 +95,7 @@ fn remove_file_best_effort(path: &Path) {
     let _ = fs::remove_file(path);
 }
 
-fn download_attempt<E, F>(
+async fn download_attempt<E, F>(
     request: &StageRequest<'_>,
     download_url: &str,
     expected: &str,
@@ -110,14 +110,15 @@ where
     let config = request.config;
     prepare_temp_download_dir(&config.temp_download_dir)?;
 
-    download_file(
+    download_file_async(
         download_url,
         partial_path,
         request.client,
         &[],
         get_env,
         on_progress,
-    )?;
+    )
+    .await?;
 
     // Verify the archive as downloaded, before a single byte is unpacked.
     let verification = match verify_file_sha256(partial_path, Some(expected)) {
@@ -177,7 +178,7 @@ fn set_executable(path: &Path) -> io::Result<()> {
 
 /// Download, verify, and extract the release binary into the temp download
 /// directory. The binary is not installed until `install_staged_binary` runs.
-pub fn stage_binary<E, F>(
+pub async fn stage_binary<E, F>(
     request: &StageRequest<'_>,
     get_env: &E,
     mut on_progress: F,
@@ -214,7 +215,8 @@ where
         request.own_checksums,
         request.client,
         get_env,
-    );
+    )
+    .await;
     let expected = expected_checksum(
         request.package_name,
         request.version,
@@ -250,7 +252,9 @@ where
             &partial_path,
             get_env,
             &mut on_progress,
-        ) {
+        )
+        .await
+        {
             Ok(path) => break path,
             Err(error) => {
                 if attempt >= max_attempts || !error.is_retryable() {
@@ -266,7 +270,7 @@ where
                         attempt + 1
                     );
                 }
-                std::thread::sleep(delay);
+                tokio::time::sleep(delay).await;
                 attempt += 1;
             }
         }

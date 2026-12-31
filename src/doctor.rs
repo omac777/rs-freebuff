@@ -422,16 +422,18 @@ pub fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
-pub fn latest_published_version<E: Fn(&str) -> Option<String>>(
+pub async fn latest_published_version<E: Fn(&str) -> Option<String>>(
     package_name: &str,
     client: &ClientConfig,
     get_env: &E,
 ) -> Option<String> {
-    fetch_registry_release(package_name, "latest", client, get_env).map(|release| release.version)
+    fetch_registry_release(package_name, "latest", client, get_env)
+        .await
+        .map(|release| release.version)
 }
 
 /// Run all local doctor checks and collect the findings.
-pub fn build_report<E: Fn(&str) -> Option<String>>(
+pub async fn build_report<E: Fn(&str) -> Option<String>>(
     config: &Config,
     platform: &str,
     version: &str,
@@ -440,7 +442,7 @@ pub fn build_report<E: Fn(&str) -> Option<String>>(
     client: &ClientConfig,
     get_env: &E,
 ) -> DoctorReport {
-    let latest = latest_published_version(&config.package_name, client, get_env);
+    let latest = latest_published_version(&config.package_name, client, get_env).await;
 
     let mut findings = install_findings(
         version,
@@ -469,7 +471,7 @@ pub fn build_report<E: Fn(&str) -> Option<String>>(
     let api_url = crate::doctor_network::api_base_url(get_env);
     findings.extend(crate::doctor_network::network_findings(
         &api_url, get_env,
-    ));
+    ).await);
 
     // Local system checks: PATH, Node, history, logs, processes, git, disk,
     // temp, memory, file-watch limits, synced folders, architecture.

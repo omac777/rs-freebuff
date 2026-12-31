@@ -7,7 +7,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use regex::Regex;
 
 use crate::doctor::{Finding, Severity};
-use crate::download::block_on;
 
 const CLOCK_SKEW_WARN_MS: i64 = 20_000;
 const CLOCK_SKEW_ERROR_MS: i64 = 5 * 60_000;
@@ -134,12 +133,7 @@ fn now_ms() -> i64 {
 }
 
 /// Read the HTTP `Date` header with a HEAD request. Redirects are not followed.
-pub fn read_clock_skew(url: &str) -> ClockReading {
-    block_on(read_clock_skew_async(url))
-}
-
-/// Async version of [`read_clock_skew`].
-pub async fn read_clock_skew_async(url: &str) -> ClockReading {
+pub async fn read_clock_skew(url: &str) -> ClockReading {
     let started = now_ms();
     let client = match reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -277,11 +271,7 @@ fn probe_client() -> Option<reqwest::Client> {
         .ok()
 }
 
-pub fn probe_endpoint(endpoint: Endpoint) -> EndpointResult {
-    block_on(probe_endpoint_async(endpoint))
-}
-
-pub async fn probe_endpoint_async(endpoint: Endpoint) -> EndpointResult {
+pub async fn probe_endpoint(endpoint: Endpoint) -> EndpointResult {
     let started = now_ms();
     let outcome = match probe_client() {
         Some(client) => match client.get(&endpoint.url).send().await {
@@ -923,7 +913,10 @@ pub fn api_base_url<E: Fn(&str) -> Option<String>>(get_env: &E) -> String {
         .to_string()
 }
 
-pub fn network_findings<E: Fn(&str) -> Option<String>>(api_url: &str, get_env: &E) -> Vec<Finding> {
+pub async fn network_findings<E: Fn(&str) -> Option<String>>(
+    api_url: &str,
+    get_env: &E,
+) -> Vec<Finding> {
     let mut out = Vec::new();
     let endpoints = vec![
         Endpoint {
@@ -942,7 +935,10 @@ pub fn network_findings<E: Fn(&str) -> Option<String>>(api_url: &str, get_env: &
             url: "https://registry.npmjs.org/".to_string(),
         },
     ];
-    let results: Vec<EndpointResult> = endpoints.into_iter().map(probe_endpoint).collect();
+    let mut results: Vec<EndpointResult> = Vec::with_capacity(endpoints.len());
+    for endpoint in endpoints {
+        results.push(probe_endpoint(endpoint).await);
+    }
     out.extend(endpoint_findings(&results));
 
     let host = url::Url::parse(api_url)
@@ -965,7 +961,7 @@ pub fn network_findings<E: Fn(&str) -> Option<String>>(api_url: &str, get_env: &
     out.extend(proxy_findings(get_env));
     out.extend(environment_findings(get_env));
 
-    let reading = read_clock_skew(api_url);
+    let reading = read_clock_skew(api_url).await;
     out.push(clock_finding(&reading, std::env::consts::OS));
     out
 }

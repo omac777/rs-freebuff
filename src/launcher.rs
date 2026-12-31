@@ -92,7 +92,7 @@ pub fn current_installed_version<E: Fn(&str) -> Option<String>>(
 
 /// Make sure an installed binary is ready. Download and install a release only
 /// when no binary exists or the wrapper needs a newer version.
-pub fn ensure_binary_ready<E, F>(
+pub async fn ensure_binary_ready<E, F>(
     context: &LaunchContext<'_>,
     get_env: &E,
     on_progress: F,
@@ -117,6 +117,7 @@ where
             context.client,
             get_env,
         )
+        .await
         .ok_or(LauncherError::LatestVersionUnknown)?;
         version = Some(release.version);
         binary_checksums = release.binary_checksums;
@@ -150,7 +151,7 @@ where
         own_checksums: context.own_checksums,
         quiet: false,
     };
-    let staged = stage_binary(&request, get_env, on_progress)?;
+    let staged = stage_binary(&request, get_env, on_progress).await?;
     install_staged_binary(&staged, context.config, &InstallOptions::default())?;
     Ok(())
 }
@@ -178,7 +179,7 @@ pub fn exit_code_and_signal(status: &ExitStatus) -> (Option<i32>, Option<&'stati
 
 /// Run the installed binary and, when it dies like a missing-AVX2 CPU, switch
 /// to the baseline build and relaunch it once.
-pub fn handle_exit<E, F>(
+pub async fn handle_exit<E, F>(
     context: &LaunchContext<'_>,
     args: &[String],
     get_env: &E,
@@ -279,7 +280,9 @@ where
             "latest",
             context.client,
             get_env,
-        ) else {
+        )
+        .await
+        else {
             return Ok(status);
         };
         version = Some(release.version);
@@ -302,7 +305,7 @@ where
         own_checksums: context.own_checksums,
         quiet: false,
     };
-    let staged = stage_binary(&request, get_env, &mut on_progress)?;
+    let staged = stage_binary(&request, get_env, &mut on_progress).await?;
     install_staged_binary(&staged, context.config, &InstallOptions::default())?;
 
     spawn_installed_binary(context.config, args).map_err(LauncherError::Io)
@@ -396,8 +399,8 @@ mod tests {
         assert_eq!(required_wrapper_version(Some("0.3.0"), Some("0.2.39")), None);
     }
 
-    #[test]
-    fn ready_when_installed_binary_meets_wrapper_version() {
+    #[tokio::test]
+    async fn ready_when_installed_binary_meets_wrapper_version() {
         let root = temp_root("ready");
         let config = Config::new("freebuff", "linux", &root, 11, true);
         fs::create_dir_all(&config.config_dir).expect("create config dir");
@@ -423,7 +426,7 @@ mod tests {
             has_avx2: true,
         };
         let env = |_name: &str| None;
-        let result = ensure_binary_ready(&context, &env, |_progress| {});
+        let result = ensure_binary_ready(&context, &env, |_progress| {}).await;
         assert!(result.is_ok());
 
         let _ = fs::remove_dir_all(&root);
