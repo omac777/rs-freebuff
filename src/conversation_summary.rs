@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{LazyLock, Mutex};
 
+use async_trait::async_trait;
 use regex::Regex;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -452,22 +453,25 @@ pub struct SummaryStreamRequest {
     pub extra_codebuff_metadata: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SummaryStreamEvent {
     Text(String),
     Error(String),
     Done { aborted: bool },
 }
 
+#[async_trait(?Send)]
 pub trait SummaryStream {
-    fn next_event(&mut self) -> SummaryStreamEvent;
+    async fn next_event(&mut self) -> SummaryStreamEvent;
     fn finish_reason(&self) -> Option<String>;
     fn usage(&self) -> Option<SummaryUsage> {
         None
     }
 }
 
+#[async_trait(?Send)]
 pub trait SummaryStreamFactory {
-    fn open(
+    async fn open(
         &mut self,
         request: SummaryStreamRequest,
     ) -> Result<Box<dyn SummaryStream>, String>;
@@ -518,7 +522,7 @@ pub struct GeneratedSummary {
 
 /// Asks the model for the summary. `history` must be what the agent's next
 /// request sends, or the cache misses.
-pub fn generate_conversation_summary(
+pub async fn generate_conversation_summary(
     params: GenerateConversationSummaryParams<'_>,
 ) -> Result<GeneratedSummary, GenerateSummaryError> {
     let history = params.history;
@@ -562,10 +566,11 @@ pub fn generate_conversation_summary(
             summary_id: summary_id.clone(),
             extra_codebuff_metadata: metadata,
         })
+        .await
         .map_err(GenerateSummaryError::Refusal)?;
     let mut text = String::new();
     loop {
-        match stream.next_event() {
+        match stream.next_event().await {
             SummaryStreamEvent::Done { aborted } => {
                 if aborted && (params.is_aborted)() {
                     return Err(GenerateSummaryError::Aborted);
@@ -841,7 +846,7 @@ fn log_summary(context: &mut SummaryLogContext<'_, '_, '_>, extra: Value, messag
 
 /// Runs `generate_conversation_summary` and logs its outcome; never fails
 /// except on the caller's own abort, or a refused request when asked.
-pub fn summarize_and_log(
+pub async fn summarize_and_log(
     params: SummarizeAndLogParams<'_>,
 ) -> Result<Option<ConversationSummary>, SummarizeError> {
     let SummarizeAndLogParams {
@@ -886,6 +891,7 @@ pub fn summarize_and_log(
             is_aborted,
             on_usage: Some(&mut usage_callback),
         })
+        .await
     };
     let cancel_aborted = cancel_signal.is_some_and(|check| check());
     match generation {
@@ -1116,4 +1122,78 @@ mod tests {
         let latest = store.latest(Some(&state_newer), &messages).expect("latest");
         assert_eq!(latest.created_at, 20);
     }
+
+    struct FakeSummaryStream {
+        events: std::collections::VecDeque<SummaryStreamEvent>,
+        finish_reason: Option<String>,
+    }
+
+    #[async_trait(?Send)]
+    impl SummaryStream for FakeSummaryStream {
+        async fn next_event(&mut self) -> SummaryStreamEvent {
+            self.events
+                .pop_front()
+                .unwrap_or(SummaryStreamEvent::Done { aborted: false })
+        }
+
+        fn finish_reason(&self) -> Option<String> {
+            self.finish_reason.clone()
+        }
+    }
+
+    struct FakeSummaryFactory {
+        events: Vec<SummaryStreamEvent>,
+    }
+
+    #[async_trait(?Send)]
+    impl SummaryStreamFactory for FakeSummaryFactory {
+        async fn open(
+            &mut self,
+            _request: SummaryStreamRequest,
+        ) -> Result<Box<dyn SummaryStream>, String> {
+            Ok(Box::new(FakeSummaryStream {
+                events: self.events.clone().into(),
+                finish_reason: Some("stop".to_string()),
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn async_generate_conversation_summary_reads_stream() {
+        let history = vec![
+            message("user", json!("task")),
+            message("assistant", json!("done")),
+        ];
+        let text = format!(
+            "## Objective\n- {}",
+            "summarize the conversation ".repeat(12)
+        );
+        let mut factory = FakeSummaryFactory {
+            events: vec![
+                SummaryStreamEvent::Text(text.clone()),
+                SummaryStreamEvent::Done { aborted: false },
+            ],
+        };
+        let not_aborted = || false;
+        let generated = generate_conversation_summary(GenerateConversationSummaryParams {
+            summary_id: Some("sum-1".to_string()),
+            history: &history,
+            system: "system",
+            context_tokens: Some(100),
+            target_tokens: 500,
+            style: CompactionSummaryStyle::Task,
+            max_output_tokens: Some(1000),
+            stream: &mut factory,
+            is_aborted: &not_aborted,
+            on_usage: None,
+        })
+        .await
+        .expect("summary");
+        assert_eq!(generated.summary.id, "sum-1");
+        assert_eq!(generated.summary.text, text);
+        assert_eq!(generated.summary.covered_messages, 2);
+        assert_eq!(generated.summary.anchor, message_fingerprint(&history[1]));
+        assert_eq!(generated.finish_reason.as_deref(), Some("stop"));
+    }
+
 }

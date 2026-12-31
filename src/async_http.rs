@@ -6,6 +6,8 @@
 //! assembler, but sends and reads with async I/O and supports real cancellation
 //! and idle timeouts.
 
+use std::collections::VecDeque;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -21,7 +23,10 @@ use tokio::sync::Notify;
 use crate::agent_stream::{
     ACTING_USER_HEADER, AgentStreamConfig, AgentStreamError, AgentStreamEvent,
     ChatStreamAssembler, FunctionTool, SSE_GZIP_RECOVERY_HEADER, SSE_GZIP_RECOVERY_VALUE,
-    TurnResult, build_chat_request,
+    SseDecoder, TurnResult, build_chat_request,
+};
+use crate::conversation_summary::{
+    SummaryStream, SummaryStreamEvent, SummaryStreamFactory, SummaryStreamRequest,
 };
 
 const PROVIDER_USER_AGENT: &str = "ai-sdk/openai-compatible/0.0.0/codebuff";
@@ -247,6 +252,183 @@ impl AsyncHttpClient {
             }
         }
         Ok(assembler.finish(on_event))
+    }
+}
+
+/// Async `reqwest` stream factory for structured summaries. It sends to the
+/// same chat-completions endpoint with the summary request body and metadata.
+pub struct ReqwestSummaryStreamFactory {
+    client: AsyncHttpClient,
+    config: AgentStreamConfig,
+}
+
+impl ReqwestSummaryStreamFactory {
+    pub fn new(client: AsyncHttpClient, config: AgentStreamConfig) -> Self {
+        Self { client, config }
+    }
+}
+
+type SummaryByteStream =
+    Pin<Box<dyn futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>>>>;
+
+struct ReqwestSummaryStream {
+    stream: SummaryByteStream,
+    decoder: SseDecoder,
+    pending: VecDeque<SummaryStreamEvent>,
+    done: bool,
+    finish_reason: Option<String>,
+}
+
+impl ReqwestSummaryStream {
+    fn push_events(&mut self, bytes: &[u8]) {
+        for event in self.decoder.push(bytes) {
+            let data = event.data.trim().to_string();
+            if data.is_empty() {
+                continue;
+            }
+            if data == "[DONE]" {
+                self.done = true;
+                self.pending.push_back(SummaryStreamEvent::Done { aborted: false });
+                continue;
+            }
+            let Ok(chunk) = serde_json::from_str::<Value>(&data) else {
+                self.pending.push_back(SummaryStreamEvent::Error(format!(
+                    "Invalid response data: {data}"
+                )));
+                continue;
+            };
+            if let Some(error) = chunk.get("error") {
+                let message = error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| error.to_string());
+                self.pending.push_back(SummaryStreamEvent::Error(message));
+                continue;
+            }
+            let choice = chunk
+                .get("choices")
+                .and_then(Value::as_array)
+                .and_then(|choices| choices.first());
+            if let Some(reason) = choice
+                .and_then(|choice| choice.get("finish_reason"))
+                .and_then(Value::as_str)
+            {
+                self.finish_reason = Some(reason.to_string());
+            }
+            if let Some(text) = choice
+                .and_then(|choice| choice.get("delta"))
+                .and_then(|delta| delta.get("content"))
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+            {
+                self.pending
+                    .push_back(SummaryStreamEvent::Text(text.to_string()));
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl SummaryStream for ReqwestSummaryStream {
+    async fn next_event(&mut self) -> SummaryStreamEvent {
+        loop {
+            if let Some(event) = self.pending.pop_front() {
+                return event;
+            }
+            if self.done {
+                return SummaryStreamEvent::Done { aborted: false };
+            }
+            match futures_util::StreamExt::next(&mut self.stream).await {
+                None => {
+                    self.done = true;
+                    let tail = self.decoder.finish();
+                    for event in tail {
+                        let data = event.data.trim();
+                        if data.is_empty() {
+                            continue;
+                        }
+                        if data == "[DONE]" {
+                            continue;
+                        }
+                        if let Ok(chunk) = serde_json::from_str::<Value>(data) {
+                            if let Some(text) = chunk
+                                .get("choices")
+                                .and_then(Value::as_array)
+                                .and_then(|choices| choices.first())
+                                .and_then(|choice| choice.get("delta"))
+                                .and_then(|delta| delta.get("content"))
+                                .and_then(Value::as_str)
+                                .filter(|text| !text.is_empty())
+                            {
+                                self.pending
+                                    .push_back(SummaryStreamEvent::Text(text.to_string()));
+                            }
+                            if let Some(reason) = chunk
+                                .get("choices")
+                                .and_then(Value::as_array)
+                                .and_then(|choices| choices.first())
+                                .and_then(|choice| choice.get("finish_reason"))
+                                .and_then(Value::as_str)
+                            {
+                                self.finish_reason = Some(reason.to_string());
+                            }
+                        }
+                    }
+                    if let Some(event) = self.pending.pop_front() {
+                        return event;
+                    }
+                    return SummaryStreamEvent::Done { aborted: false };
+                }
+                Some(Err(error)) => {
+                    self.done = true;
+                    return SummaryStreamEvent::Error(error.to_string());
+                }
+                Some(Ok(bytes)) => self.push_events(&bytes),
+            }
+        }
+    }
+
+    fn finish_reason(&self) -> Option<String> {
+        self.finish_reason.clone()
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl SummaryStreamFactory for ReqwestSummaryStreamFactory {
+    async fn open(
+        &mut self,
+        request: SummaryStreamRequest,
+    ) -> Result<Box<dyn SummaryStream>, String> {
+        let mut metadata = self.config.metadata();
+        for (key, value) in &request.extra_codebuff_metadata {
+            if !matches!(key.as_str(), "run_id" | "client_id" | "cost_mode") {
+                metadata.insert(key.clone(), Value::String(value.clone()));
+            }
+        }
+        let body = serde_json::json!({
+            "model": self.config.model,
+            "messages": request.messages,
+            "max_tokens": request.max_output_tokens,
+            "stream": true,
+            "stream_options": { "include_usage": true },
+            "codebuff_metadata": Value::Object(metadata),
+            "provider": { "allow_fallbacks": true },
+        });
+        let headers = AsyncHttpClient::headers(&self.config).map_err(|error| error.to_string())?;
+        let url = self.config.chat_completions_url();
+        let response = self
+            .client
+            .send(&url, &body, &headers)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(Box::new(ReqwestSummaryStream {
+            stream: Box::pin(response.bytes_stream()),
+            decoder: SseDecoder::new(),
+            pending: VecDeque::new(),
+            done: false,
+            finish_reason: None,
+        }))
     }
 }
 
