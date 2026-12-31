@@ -3,24 +3,19 @@ use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use freebuff::args::{Command as CliCommand, HELP, parse_args};
+use freebuff::agent_session::{AgentSession, AgentSessionConfig, resolve_credentials};
+use freebuff::args::{Args, Command as CliCommand, HELP, parse_args};
 use freebuff::config::{Config, DEFAULT_PACKAGE_NAME, home_dir_from_env};
-use freebuff::display::{format_bytes, progress_bar};
 use freebuff::doctor::{
     DoctorArgs, DoctorFormat, build_report, doctor_help, format_report, parse_doctor_args,
 };
-use freebuff::download::{ClientConfig, Progress};
-use freebuff::deferred::adopt_orphaned_staged_updates;
-use freebuff::launcher::{LaunchContext, current_installed_version, ensure_binary_ready, handle_exit};
+use freebuff::download::ClientConfig;
 use freebuff::login::{
     DEFAULT_FREEBUFF_WEB_URL, LoginOutcome, compute_fingerprint_id, read_auth_token,
     run_plain_login,
 };
 use freebuff::normal_login::run_normal_login;
-use freebuff::target::{
-    arch_from_rust_arch, detect_machine_has_avx2_with_record, platform_from_rust_os,
-    probe_cpu_avx2,
-};
+use freebuff::target::{arch_from_rust_arch, platform_from_rust_os};
 use freebuff::version::compare_versions;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -66,8 +61,8 @@ async fn main() -> ExitCode {
         None => {}
     }
 
-    match run_agent(&raw_args).await {
-        Ok(status) => ExitCode::from(status.code().unwrap_or(1).clamp(0, 255) as u8),
+    match run_agent(&args).await {
+        Ok(code) => code,
         Err(error) => {
             eprintln!("{error}");
             ExitCode::from(1)
@@ -164,8 +159,8 @@ fn platform_and_arch() -> Result<(&'static str, &'static str), String> {
     Ok((platform, arch))
 }
 
-async fn run_agent(raw_args: &[String]) -> Result<std::process::ExitStatus, Box<dyn std::error::Error>> {
-    let (platform, arch) = platform_and_arch()?;
+async fn run_agent(args: &Args) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let (platform, _arch) = platform_and_arch()?;
     let get_env = |name: &str| env::var(name).ok();
     let Some(home_dir) = home_dir_from_env(get_env) else {
         return Err("Could not determine home directory".into());
@@ -180,43 +175,12 @@ async fn run_agent(raw_args: &[String]) -> Result<std::process::ExitStatus, Box<
     );
     let client = ClientConfig {
         user_agent: config.user_agent.clone(),
-        timeout: Duration::from_millis(config.download_request_timeout_ms),
+        timeout: Duration::from_millis(config.request_timeout_ms),
         max_redirects: 10,
     };
-    let has_avx2 = detect_machine_has_avx2_with_record(
-        &config.config_dir,
-        platform,
-        arch,
-        probe_cpu_avx2,
-    );
-    let context = LaunchContext {
-        config: &config,
-        client: &client,
-        package_name: DEFAULT_PACKAGE_NAME,
-        platform,
-        arch,
-        wrapper_version: Some(VERSION),
-        own_checksums: None,
-        has_avx2,
-    };
-
-    let installed_version = current_installed_version(&context, &get_env);
-    let _ = adopt_orphaned_staged_updates(
-        &config,
-        platform,
-        arch,
-        DEFAULT_PACKAGE_NAME,
-        has_avx2,
-        &get_env,
-        installed_version.as_deref(),
-    );
-
-    ensure_binary_ready(&context, &get_env, print_progress).await?;
-    eprintln!();
 
     // Normal login gate, as the reference TUI shows its modal when no login
-    // exists. Non-interactive runs keep the old behavior and let the binary
-    // decide; the plain-text fallback stays `freebuff login`.
+    // exists.
     let has_token = read_auth_token(&config).is_some()
         || env::var("CODEBUFF_API_KEY")
             .ok()
@@ -248,8 +212,78 @@ async fn run_agent(raw_args: &[String]) -> Result<std::process::ExitStatus, Box<
         }
     }
 
-    let status = handle_exit(&context, raw_args, &get_env, print_progress).await?;
-    Ok(status)
+    let Some((base_url, api_key)) = resolve_credentials(read_auth_token(&config), get_env) else {
+        return Err("Not logged in. Run 'freebuff login' to sign in.".into());
+    };
+
+    let cwd = match &args.cwd {
+        Some(path) if path.is_absolute() => path.clone(),
+        Some(path) => env::current_dir()?.join(path),
+        None => env::current_dir()?,
+    };
+    if !cwd.is_dir() {
+        return Err(format!("Working directory does not exist: {}", cwd.display()).into());
+    }
+
+    let session_config = AgentSessionConfig::new(api_key, cwd, compute_fingerprint_id())
+        .with_base_url(base_url);
+    let mut session = AgentSession::new(session_config).await?;
+
+    let stdin = std::io::stdin();
+    let interactive = stdin.is_terminal();
+    loop {
+        if interactive {
+            print!("> ");
+            std::io::stdout().flush()?;
+        }
+        let mut line = String::new();
+        let read = stdin.read_line(&mut line)?;
+        if read == 0 {
+            break;
+        }
+        let prompt = line.trim();
+        if prompt.is_empty() {
+            continue;
+        }
+        if matches!(prompt, "/exit" | "/quit") {
+            break;
+        }
+        let result = session
+            .prompt_with_callback(prompt, &mut render_agent_action)
+            .await;
+        if let Err(error) = result {
+            eprintln!("Error: {error}");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn render_agent_action(action: &serde_json::Value) {
+    let action_type = action.get("type").and_then(serde_json::Value::as_str);
+    if action_type == Some("response-chunk") {
+        let Some(chunk) = action.get("chunk") else {
+            return;
+        };
+        if let Some(text) = chunk.as_str() {
+            print!("{text}");
+            let _ = std::io::stdout().flush();
+            return;
+        }
+        match chunk.get("type").and_then(serde_json::Value::as_str) {
+            Some("finish") => println!(),
+            Some("error") => {
+                if let Some(message) = chunk.get("message").and_then(serde_json::Value::as_str) {
+                    eprintln!("\nError: {message}");
+                }
+            }
+            Some("tool_call") => {
+                if let Some(name) = chunk.get("toolName").and_then(serde_json::Value::as_str) {
+                    eprintln!("\n[tool] {name}");
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 async fn run_doctor_cli(args: &[String]) -> ExitCode {
@@ -323,25 +357,3 @@ async fn run_doctor_cli(args: &[String]) -> ExitCode {
     }
 }
 
-fn print_progress(progress: Progress) {
-    match progress.total_bytes {
-        Some(total) if total > 0 => {
-            let percent = progress
-                .downloaded_bytes
-                .saturating_mul(100)
-                .checked_div(total)
-                .unwrap_or(0)
-                .min(100) as u32;
-            eprint!(
-                "\rDownloading... {} {percent}% of {}",
-                progress_bar(percent, 30),
-                format_bytes(total)
-            );
-        }
-        _ => eprint!(
-            "\rDownloading... {}",
-            format_bytes(progress.downloaded_bytes)
-        ),
-    }
-    let _ = std::io::stderr().flush();
-}

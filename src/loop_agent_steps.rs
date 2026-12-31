@@ -981,8 +981,9 @@ mod tests {
         chunks: std::collections::VecDeque<StreamChunk>,
     }
 
+    #[async_trait::async_trait(?Send)]
     impl ModelStreamSource for ScriptedSource {
-        fn next_chunk(&mut self) -> Option<StreamChunk> {
+        async fn next_chunk(&mut self) -> Option<StreamChunk> {
             self.chunks.pop_front()
         }
         fn finish_reason(&self) -> Option<String> {
@@ -990,8 +991,9 @@ mod tests {
         }
     }
 
+    #[async_trait::async_trait(?Send)]
     impl StepModel for ScriptedModel {
-        fn stream(&mut self, _request: AgentStreamRequest) -> Box<dyn ModelStreamSource> {
+        async fn stream(&mut self, _request: AgentStreamRequest) -> Box<dyn ModelStreamSource> {
             let chunks = self.turns.pop_front().unwrap_or_default();
             Box::new(ScriptedSource {
                 chunks: chunks.into(),

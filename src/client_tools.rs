@@ -318,6 +318,131 @@ impl std::fmt::Debug for ClientToolRuntime {
     }
 }
 
+/// Terminal client implementation of the client tool bridge. `ask_user`
+/// prints each question and reads answers from standard input; `browser_logs`
+/// has no browser host in the terminal client and reports that error.
+#[derive(Debug, Default)]
+pub struct TerminalClientToolHandler;
+
+impl TerminalClientToolHandler {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+fn read_line_from_stdin() -> Result<Option<String>, String> {
+    use std::io::{BufRead, Write};
+    let mut line = String::new();
+    print!("Select an option number or type an answer (empty skips): ");
+    std::io::stdout()
+        .flush()
+        .map_err(|error| error.to_string())?;
+    let read = std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|error| error.to_string())?;
+    if read == 0 {
+        return Ok(None);
+    }
+    Ok(Some(line.trim().to_string()))
+}
+
+fn ask_user_questions(input: &Value) -> Result<Value, String> {
+    let questions = input
+        .get("questions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Must provide at least one question".to_string())?;
+    let mut answers = Vec::new();
+    let mut skipped = false;
+    for (question_index, question) in questions.iter().enumerate() {
+        let prompt = question
+            .get("question")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let header = question
+            .get("header")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !header.is_empty() {
+            println!("[{header}]");
+        }
+        println!("{prompt}");
+        let options = question
+            .get("options")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let labels: Vec<String> = options
+            .iter()
+            .map(|option| {
+                option
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        for (index, option) in options.iter().enumerate() {
+            let label = labels[index].as_str();
+            let description = option
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if description.is_empty() {
+                println!("  {}. {label}", index + 1);
+            } else {
+                println!("  {}. {label} - {description}", index + 1);
+            }
+        }
+        let answer = read_line_from_stdin()?;
+        let Some(answer) = answer else {
+            skipped = true;
+            break;
+        };
+        if answer.is_empty() {
+            skipped = true;
+            break;
+        }
+        let selected = answer
+            .parse::<usize>()
+            .ok()
+            .filter(|index| *index >= 1 && *index <= labels.len())
+            .map(|index| labels[index - 1].clone())
+            .unwrap_or(answer);
+        answers.push(json!({
+            "questionIndex": question_index,
+            "selectedOption": selected,
+        }));
+    }
+    let mut response = serde_json::Map::new();
+    response.insert("answers".to_string(), Value::Array(answers));
+    if skipped {
+        response.insert("skipped".to_string(), Value::Bool(true));
+    }
+    Ok(Value::Object(response))
+}
+
+#[async_trait(?Send)]
+impl ClientToolCallHandler for TerminalClientToolHandler {
+    async fn request_client_tool_call(
+        &mut self,
+        call: ClientToolCall,
+    ) -> Result<Vec<ToolOutputPart>, String> {
+        match call.tool_name.as_str() {
+            "ask_user" => {
+                let response = tokio::task::spawn_blocking(move || ask_user_questions(&call.input))
+                    .await
+                    .map_err(|error| error.to_string())??;
+                Ok(vec![ToolOutputPart::Json(response)])
+            }
+            "browser_logs" => {
+                Err("browser_logs is not available in this client.".to_string())
+            }
+            other => Err(format!("Unsupported client tool: {other}")),
+        }
+    }
+}
+
 pub async fn handle_browser_logs(
     input: &Value,
     handler: &mut dyn ClientToolCallHandler,

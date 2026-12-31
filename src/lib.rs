@@ -6,6 +6,7 @@
 pub mod agent_id;
 pub mod agent_output;
 pub mod agent_registry;
+pub mod agent_session;
 pub mod agent_state;
 pub mod agent_template;
 pub mod agent_validation;
@@ -69,6 +70,7 @@ pub mod prompt_agent_stream;
 pub mod prompt_format;
 pub mod project_file_tree;
 pub mod redirect;
+pub mod reqwest_model;
 pub mod release;
 pub mod repair_custom_tool_input;
 pub mod repair_tool_json;

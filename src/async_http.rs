@@ -6,7 +6,7 @@
 //! assembler, but sends and reads with async I/O and supports real cancellation
 //! and idle timeouts.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +28,8 @@ use crate::agent_stream::{
 use crate::conversation_summary::{
     SummaryStream, SummaryStreamEvent, SummaryStreamFactory, SummaryStreamRequest,
 };
+use crate::process_stream::ModelStreamSource;
+use crate::stream_chunk::{StreamChunk, StreamRecoverySource, ToolCallChunk};
 
 const PROVIDER_USER_AGENT: &str = "ai-sdk/openai-compatible/0.0.0/codebuff";
 /// Match `withGzipRequestBody`: smaller bodies go plain.
@@ -207,6 +209,43 @@ impl AsyncHttpClient {
         self.stream_agent_body(config, &body, cancel, on_event).await
     }
 
+    /// Open a live chat-completions response stream. The caller drives it
+    /// through `ModelStreamSource`, so tool calls and text reach
+    /// `process_stream` as they arrive.
+    pub async fn open_agent_stream(
+        &self,
+        config: &AgentStreamConfig,
+        body: &Value,
+        cancel: Option<AsyncCancel>,
+    ) -> Result<Box<dyn ModelStreamSource>, AgentStreamError> {
+        if cancel.as_ref().is_some_and(AsyncCancel::is_cancelled) {
+            return Err(AgentStreamError::Transport("Request aborted".to_string()));
+        }
+        let headers = Self::headers(config)?;
+        let url = config.chat_completions_url();
+        let response = if let Some(cancel) = &cancel {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(AgentStreamError::Transport("Request aborted".to_string())),
+                response = self.send(&url, body, &headers) => response?,
+            }
+        } else {
+            self.send(&url, body, &headers).await?
+        };
+        Ok(Box::new(AsyncAgentStreamSource {
+            stream: Box::pin(response.bytes_stream()),
+            assembler: ChatStreamAssembler::new(),
+            pending: VecDeque::new(),
+            tool_names: HashMap::new(),
+            finish_reason: None,
+            message_id: None,
+            done: false,
+            stopped: false,
+            cancel,
+            idle_timeout: self.config.idle_timeout,
+        }))
+    }
+
     /// Stream a chat-completions turn with an explicit body (for example a
     /// request built with extra template fields).
     pub async fn stream_agent_body(
@@ -252,6 +291,169 @@ impl AsyncHttpClient {
             }
         }
         Ok(assembler.finish(on_event))
+    }
+}
+
+/// Live async provider stream for one agent step. Bytes are decoded by
+/// `ChatStreamAssembler` and each provider event becomes one `StreamChunk`.
+pub struct AsyncAgentStreamSource {
+    stream: Pin<Box<dyn futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>>>>,
+    assembler: ChatStreamAssembler,
+    pending: VecDeque<StreamChunk>,
+    tool_names: HashMap<String, String>,
+    finish_reason: Option<String>,
+    message_id: Option<String>,
+    done: bool,
+    stopped: bool,
+    cancel: Option<AsyncCancel>,
+    idle_timeout: Option<Duration>,
+}
+
+impl AsyncAgentStreamSource {
+    fn apply_event(&mut self, event: AgentStreamEvent) {
+        match event {
+            AgentStreamEvent::ResponseMetadata { id, .. } => {
+                if id.is_some() {
+                    self.message_id = id;
+                }
+            }
+            AgentStreamEvent::TextDelta(text) => {
+                self.pending.push_back(StreamChunk::Text { text, agent_id: None });
+            }
+            AgentStreamEvent::ReasoningDelta(text) => {
+                self.pending.push_back(StreamChunk::Reasoning {
+                    text,
+                    provider_options: None,
+                });
+            }
+            AgentStreamEvent::ToolInputStart { id, name } => {
+                self.tool_names.insert(id, name);
+            }
+            AgentStreamEvent::ToolInputDelta { id, delta } => {
+                let tool_name = self.tool_names.get(&id).cloned().unwrap_or_default();
+                self.pending.push_back(StreamChunk::ToolInput {
+                    id,
+                    tool_name,
+                    delta,
+                });
+            }
+            AgentStreamEvent::ToolCall {
+                id,
+                name,
+                arguments,
+            } => {
+                self.tool_names.entry(id.clone()).or_insert_with(|| name.clone());
+                let input = serde_json::from_str(&arguments).unwrap_or(Value::Null);
+                self.pending.push_back(StreamChunk::ToolCall(ToolCallChunk {
+                    tool_call_id: id,
+                    tool_name: name,
+                    input,
+                    provider_options: None,
+                }));
+            }
+            AgentStreamEvent::Finish { reason } => {
+                self.finish_reason = Some(reason);
+            }
+            AgentStreamEvent::Usage(_) => {}
+        }
+    }
+
+    fn drain_events(&mut self, events: Vec<AgentStreamEvent>) {
+        for event in events {
+            self.apply_event(event);
+        }
+    }
+
+    fn finish_assembler(&mut self) {
+        let mut events = Vec::new();
+        let result = self.assembler.finish(&mut |event| events.push(event));
+        self.drain_events(events);
+        if result.finish_reason.is_some() {
+            self.finish_reason = result.finish_reason;
+        }
+        if result.response_id.is_some() {
+            self.message_id = result.response_id;
+        }
+        self.done = true;
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl ModelStreamSource for AsyncAgentStreamSource {
+    async fn next_chunk(&mut self) -> Option<StreamChunk> {
+        loop {
+            if let Some(chunk) = self.pending.pop_front() {
+                return Some(chunk);
+            }
+            if self.stopped || self.done {
+                return None;
+            }
+            let idle_timeout = self.idle_timeout;
+            let cancel = self.cancel.clone();
+            let mut cancelled = false;
+            let next = if let Some(cancel) = cancel {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        cancelled = true;
+                        Ok(None)
+                    }
+                    next = next_chunk(&mut self.stream, idle_timeout) => next,
+                }
+            } else {
+                next_chunk(&mut self.stream, idle_timeout).await
+            };
+            if cancelled {
+                self.finish_assembler();
+                continue;
+            }
+            match next {
+                Ok(Some(bytes)) => {
+                    let mut events = Vec::new();
+                    match self
+                        .assembler
+                        .push_bytes(&bytes, &mut |event| events.push(event))
+                    {
+                        Ok(done) => {
+                            self.drain_events(events);
+                            if done {
+                                self.finish_assembler();
+                            }
+                        }
+                        Err(error) => {
+                            self.pending.push_back(StreamChunk::Error {
+                                message: error.to_string(),
+                                source: Some(StreamRecoverySource::ProviderError),
+                                detail: None,
+                            });
+                            self.finish_assembler();
+                        }
+                    }
+                }
+                Ok(None) => self.finish_assembler(),
+                Err(error) => {
+                    self.pending.push_back(StreamChunk::Error {
+                        message: error.to_string(),
+                        source: Some(StreamRecoverySource::StreamInterrupted),
+                        detail: None,
+                    });
+                    self.finish_assembler();
+                }
+            }
+        }
+    }
+
+    fn finish_reason(&self) -> Option<String> {
+        self.finish_reason.clone()
+    }
+
+    fn stop(&mut self) {
+        self.stopped = true;
+        self.pending.clear();
+    }
+
+    fn message_id(&self) -> Option<String> {
+        self.message_id.clone()
     }
 }
 

@@ -90,11 +90,15 @@ pub fn supports_cache_control(model: &str) -> bool {
 }
 
 /// A model stream for one step. Produces chunks through `ModelStreamSource`.
+#[async_trait::async_trait(?Send)]
 pub trait StepModel {
-    fn stream(&mut self, request: AgentStreamRequest) -> Box<dyn crate::process_stream::ModelStreamSource>;
+    async fn stream(
+        &mut self,
+        request: AgentStreamRequest,
+    ) -> Box<dyn crate::process_stream::ModelStreamSource>;
     /// The `n > 1` path: returns the raw response string, or None when
     /// aborted. The default reports it as unsupported.
-    fn prompt_n(&mut self, _request: AgentStreamRequest, _n: u32) -> Result<Option<String>, String> {
+    async fn prompt_n(&mut self, _request: AgentStreamRequest, _n: u32) -> Result<Option<String>, String> {
         Err("Multiple responses are not supported by this model runner".to_string())
     }
 }
@@ -361,6 +365,7 @@ pub async fn run_agent_step(params: RunAgentStepParams<'_>) -> Result<RunAgentSt
         let request = build_request(request_messages);
         let raw = model_runner
             .prompt_n(request, n)
+            .await
             .map_err(StepFailure::Stream)?
             .unwrap_or_default();
         let responses = parse_n_responses(&raw, n).map_err(StepFailure::Stream)?;
@@ -391,7 +396,7 @@ pub async fn run_agent_step(params: RunAgentStepParams<'_>) -> Result<RunAgentSt
     let input_history = agent_state.message_history.clone();
 
     let request = build_request(request_messages);
-    let mut source = model_runner.stream(request);
+    let mut source = model_runner.stream(request).await;
     let tool_result = process_stream(ProcessStreamRequest {
         source: source.as_mut(),
         executor,
@@ -619,8 +624,9 @@ mod tests {
         chunks: std::collections::VecDeque<StreamChunk>,
     }
 
+    #[async_trait::async_trait(?Send)]
     impl ModelStreamSource for SimpleSource {
-        fn next_chunk(&mut self) -> Option<StreamChunk> {
+        async fn next_chunk(&mut self) -> Option<StreamChunk> {
             self.chunks.pop_front()
         }
         fn finish_reason(&self) -> Option<String> {
@@ -636,8 +642,9 @@ mod tests {
         requests: Vec<AgentStreamRequest>,
     }
 
+    #[async_trait::async_trait(?Send)]
     impl StepModel for TestModel {
-        fn stream(&mut self, request: AgentStreamRequest) -> Box<dyn ModelStreamSource> {
+        async fn stream(&mut self, request: AgentStreamRequest) -> Box<dyn ModelStreamSource> {
             self.requests.push(request);
             Box::new(SimpleSource {
                 chunks: self.chunks.clone().into(),

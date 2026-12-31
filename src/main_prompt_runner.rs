@@ -120,8 +120,9 @@ mod tests {
         done: bool,
     }
 
+    #[async_trait::async_trait(?Send)]
     impl ModelStreamSource for OneTextSource {
-        fn next_chunk(&mut self) -> Option<StreamChunk> {
+        async fn next_chunk(&mut self) -> Option<StreamChunk> {
             if self.done {
                 return None;
             }
@@ -136,8 +137,9 @@ mod tests {
         }
     }
 
+    #[async_trait::async_trait(?Send)]
     impl StepModel for OneTextModel {
-        fn stream(&mut self, _request: AgentStreamRequest) -> Box<dyn ModelStreamSource> {
+        async fn stream(&mut self, _request: AgentStreamRequest) -> Box<dyn ModelStreamSource> {
             Box::new(OneTextSource { done: false })
         }
     }

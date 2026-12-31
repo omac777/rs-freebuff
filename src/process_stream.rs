@@ -28,8 +28,9 @@ use crate::tools::{ToolExecutor, ToolOutputPart};
 
 /// A provider stream for one response. The caller opens it and drives it by
 /// pulling chunks.
+#[async_trait::async_trait(?Send)]
 pub trait ModelStreamSource {
-    fn next_chunk(&mut self) -> Option<StreamChunk>;
+    async fn next_chunk(&mut self) -> Option<StreamChunk>;
     fn finish_reason(&self) -> Option<String>;
     /// Stop reading: the response was cut off by a cap or recovery limit.
     fn stop(&mut self) {}
@@ -557,7 +558,7 @@ pub async fn process_stream(
         runner.agent_state.parent_id.clone(),
     );
     runner.finish_reason = runner.source.finish_reason();
-    while let Some(chunk) = runner.source.next_chunk() {
+    while let Some(chunk) = runner.source.next_chunk().await {
         if runner.handle_chunk(chunk).await {
             runner.source.stop();
             break;
@@ -582,8 +583,9 @@ mod tests {
         stopped: bool,
     }
 
+    #[async_trait::async_trait(?Send)]
     impl ModelStreamSource for MockSource {
-        fn next_chunk(&mut self) -> Option<StreamChunk> {
+        async fn next_chunk(&mut self) -> Option<StreamChunk> {
             if self.stopped {
                 return None;
             }
