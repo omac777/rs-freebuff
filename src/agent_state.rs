@@ -56,6 +56,15 @@ impl ToolMessage {
     }
 }
 
+/// A provider token receipt for the context at one moment.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ContextTokenBaseline {
+    pub model: String,
+    pub tokens: u64,
+    pub estimated_tokens: u64,
+    pub scale: Option<f64>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AgentState {
     pub agent_id: String,
@@ -66,7 +75,8 @@ pub struct AgentState {
     /// Stored cut tool outputs, newest last, keyed by tool call id.
     pub tool_outputs: Vec<(String, BTreeMap<String, String>)>,
     pub subgoals: BTreeMap<String, Subgoal>,
-    pub context_token_baseline: Option<u64>,
+    pub context_token_baseline: Option<ContextTokenBaseline>,
+    pub context_token_count: u64,
     pub steps_remaining: Option<u32>,
     pub credits_used: u64,
     pub direct_credits_used: u64,

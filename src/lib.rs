@@ -1,3 +1,8 @@
+//! Rust rewrite of the Freebuff CLI.
+//!
+//! Reference snapshot: `freebuff-src/freebuff` at commit
+//! `557551eebfd37cf835771e5cf392fe6c9bed65ed` (2026-12-30).
+
 pub mod agent_id;
 pub mod agent_output;
 pub mod agent_registry;
@@ -9,6 +14,7 @@ pub mod args;
 pub mod checksum;
 pub mod clipboard;
 pub mod config;
+pub mod context_token_count;
 pub mod cpu_feature;
 pub mod cpu_record;
 pub mod deferred;
@@ -18,6 +24,7 @@ pub mod doctor;
 pub mod doctor_network;
 pub mod doctor_system;
 pub mod file_context;
+pub mod file_edit_loop;
 pub mod setup_import;
 pub mod setup_import_local;
 pub mod download;
@@ -25,22 +32,30 @@ pub mod http_policy;
 pub mod install;
 pub mod login;
 pub mod loopback;
+pub mod nudges;
 pub mod launcher;
 pub mod messages;
 pub mod metadata;
 pub mod normal_login;
 pub mod open_url;
 pub mod origin;
+pub mod parse_tool_calls_text;
 pub mod prompt_format;
 pub mod project_file_tree;
 pub mod redirect;
 pub mod release;
 pub mod skills;
+pub mod stream_xml_parser;
 pub mod system_prompt;
 pub mod target;
 pub mod think_tags;
+pub mod todo_loop;
 pub mod token_counter;
+pub mod tool_images;
+pub mod tool_results;
 pub mod tools;
+pub mod truncated_write_guard;
+pub mod turn_progress;
 pub mod update;
 pub mod version;
 pub mod web_url;

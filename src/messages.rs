@@ -135,6 +135,70 @@ pub fn build_user_message_content(
 }
 
 
+/// Why a turn the user stopped (Esc) ended.
+pub const USER_INTERRUPTED_MESSAGE: &str = "User interrupted the response. The assistant's previous work has been preserved.";
+
+/// Drop messages whose time-to-live ended at `end_of`.
+pub fn expire_messages(messages: &[Value], end_of: &str) -> Vec<Value> {
+    messages
+        .iter()
+        .filter(|message| match message.get("timeToLive").and_then(Value::as_str) {
+            None => true,
+            Some("agentStep") => false,
+            Some("userPrompt") => end_of != "userPrompt",
+            Some(_) => true,
+        })
+        .cloned()
+        .collect()
+}
+
+/// Frame the first text part of user content as a steering message.
+pub fn frame_steering_content(content: &[Value]) -> Vec<Value> {
+    let index = content
+        .iter()
+        .position(|part| part.get("type").and_then(Value::as_str) == Some("text"));
+    let Some(index) = index else {
+        let mut out = vec![json!({"type": "text", "text": frame_steering_text("")})];
+        out.extend(content.iter().cloned());
+        return out;
+    };
+    content
+        .iter()
+        .enumerate()
+        .map(|(i, part)| {
+            if i == index && part.get("type").and_then(Value::as_str) == Some("text") {
+                let text = part.get("text").and_then(Value::as_str).unwrap_or("");
+                let mut updated = part.clone();
+                updated["text"] = Value::String(frame_steering_text(text));
+                updated
+            } else {
+                part.clone()
+            }
+        })
+        .collect()
+}
+
+/// A runtime note with why and when it happened appended (RFC 3339 UTC).
+pub fn note_with_cause(note: &str, cause: Option<&str>, at: Option<&str>) -> String {
+    let now = time::OffsetDateTime::now_utc();
+    let timestamp = at.map(str::to_string).unwrap_or_else(|| {
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+            now.year(),
+            now.month() as u8,
+            now.day(),
+            now.hour(),
+            now.minute(),
+            now.second(),
+            now.millisecond()
+        )
+    });
+    match cause {
+        Some(cause) => format!("{note} (cause: {cause}; at {timestamp})"),
+        None => format!("{note} (at {timestamp})"),
+    }
+}
+
 /// A media tool result part.
 pub fn media_tool_result(data: &str, media_type: &str) -> Vec<Value> {
     vec![json!({"type": "media", "data": data, "mediaType": media_type})]
