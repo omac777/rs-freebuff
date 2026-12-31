@@ -23,6 +23,7 @@ pub mod free_agents;
 pub mod mcp;
 pub mod mcp_config;
 pub mod mcp_client;
+pub mod model_catalog;
 pub mod model_request;
 pub mod project_profile;
 pub mod task_check;
