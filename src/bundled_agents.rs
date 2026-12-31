@@ -25,6 +25,7 @@ pub const FREEBUFF_GPT_6_LUNA_MODEL_ID: &str = "openai/gpt-6-luna";
 pub const FREEBUFF_GPT_61_SOL_MODEL_ID: &str = "openai/gpt-6.1-sol";
 pub const FREEBUFF_GPT_61_TERRA_MODEL_ID: &str = "openai/gpt-6.1-terra";
 pub const FREEBUFF_GEMINI_4_ARGON_MODEL_ID: &str = "google/gemini-4-argon";
+pub const FREEBUFF_FABLE_5_1_MODEL_ID: &str = "anthropic/claude-fable-5.1";
 pub const FREEBUFF_GEMINI_38_FLASH_MODEL_ID: &str = "google/gemini-3.8-flash";
 pub const FREEBUFF_GLM_V52_MODEL_ID: &str = "z-ai/glm-5.2";
 pub const FREEBUFF_GLM_V53_FLASH_MODEL_ID: &str = "z-ai/glm-5.3-flash";
@@ -460,6 +461,9 @@ pub fn bundled_agent_templates() -> LocalAgentTemplates {
     for (id, template) in bundled_base3_root_templates() {
         templates.insert(id, template);
     }
+    for (id, template) in crate::bundled_base2::bundled_base2_root_templates() {
+        templates.insert(id, template);
+    }
     templates
 }
 
@@ -486,7 +490,7 @@ pub fn agent_id_for_model(model: &str) -> String {
         FREEBUFF_GEMINI_38_FLASH_MODEL_ID => "base3-free-gemini-3-8-flash",
         FREEBUFF_MUSE_SPARK_12_CONTRIBUTOR_MODEL_ID => "base3-free-muse-spark",
         FREEBUFF_MUSE_SPARK_13_CONTRIBUTOR_MODEL_ID => "base3-free-muse-spark-1-3",
-        _ => return "base2-free".to_string(),
+        _ => return crate::bundled_base2::base2_agent_id_for_model(model),
     };
     id.to_string()
 }
