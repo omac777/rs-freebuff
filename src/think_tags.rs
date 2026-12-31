@@ -53,8 +53,12 @@ pub fn strip_think_scaffolding(text: &str) -> String {
     cut_at_open_think_tag(&remove_paired_think_blocks(text)).replace(CLOSE_TAG, "")
 }
 
-/// True when an assistant turn leaked an orphan `</think>` marker into its
-/// visible content after all paired blocks are removed.
+/// How much leading content matches an orphan close for leak detection.
+pub const IMPLICIT_OPEN_BUDGET_CHARS: usize = 4000;
+
+/// True when an assistant turn leaked an orphan ` response` marker into its
+/// visible content after all paired blocks are removed. Only the head of the
+/// message counts: a marker further in is someone quoting one.
 pub fn history_leaks_think_tags(messages: &[serde_json::Value]) -> bool {
     for message in messages {
         if message.get("role").and_then(serde_json::Value::as_str) != Some("assistant") {
@@ -70,7 +74,17 @@ pub fn history_leaks_think_tags(messages: &[serde_json::Value]) -> bool {
             let Some(text) = part.get("text").and_then(serde_json::Value::as_str) else {
                 continue;
             };
-            if remove_paired_think_blocks(text).contains(CLOSE_TAG) {
+            if !text.contains(CLOSE_TAG) {
+                continue;
+            }
+            let head: String = text
+                .chars()
+                .take(IMPLICIT_OPEN_BUDGET_CHARS + CLOSE_TAG.len())
+                .collect();
+            if !head.contains(CLOSE_TAG) {
+                continue;
+            }
+            if remove_paired_think_blocks(&head).contains(CLOSE_TAG) {
                 return true;
             }
         }
@@ -109,5 +123,7 @@ mod tests {
         assert!(history_leaks_think_tags(&leaked));
         let clean = vec![json!({"role": "assistant", "content": [{"type": "text", "text": "a  thinkingx</think>"}]})];
         assert!(!history_leaks_think_tags(&clean));
+        let quoted = vec![json!({"role": "assistant", "content": [{"type": "text", "text": format!("{}a", "x".repeat(IMPLICIT_OPEN_BUDGET_CHARS + 20))}]})];
+        assert!(!history_leaks_think_tags(&quoted));
     }
 }
