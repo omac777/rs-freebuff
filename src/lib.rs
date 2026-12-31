@@ -26,6 +26,7 @@ pub mod mcp_client;
 pub mod catalog_fetch;
 pub mod device_signing;
 pub mod model_catalog;
+pub mod compiled_models;
 pub mod terminal_safe_text;
 pub mod model_request;
 pub mod project_profile;
