@@ -6,6 +6,7 @@ pub mod edit;
 pub mod files;
 pub mod ignore;
 pub mod paths;
+pub mod session;
 pub mod terminal;
 pub mod text;
 
@@ -13,6 +14,7 @@ use std::path::PathBuf;
 
 use serde_json::{Map, Value, json};
 
+use crate::agent_state::AgentState;
 use crate::agent_stream::FunctionTool;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,26 +63,63 @@ impl ToolExecutor {
         self
     }
 
-    /// Execute one tool call and return its JSON and media output parts.
+    fn execute_local(
+        &self,
+        name: &str,
+        input: &Value,
+    ) -> Result<Vec<ToolOutputPart>, ToolError> {
+        match name {
+            "read_files" => {
+                files::read_files(&self.project_root, input, self.windowed_file_reads)
+            }
+            "list_directory" => list_directory_call(&self.project_root, input),
+            "glob" => glob_call(&self.project_root, input),
+            "write_file" => edit::write_file(&self.project_root, input),
+            "str_replace" => edit::str_replace(&self.project_root, input),
+            "apply_patch" => edit::apply_patch(&self.project_root, input),
+            "run_terminal_command" => terminal::run_terminal_command(&self.project_root, input),
+            "run_file_change_hooks" => Ok(terminal::run_file_change_hooks(input)),
+            "code_search" => code_search::code_search(&self.project_root, input),
+            _ => Err(ToolError::new(format!("Unknown tool: {name}"))),
+        }
+    }
+
+    /// Execute one local tool call and return its JSON and media output parts.
     /// Tool failures become `{"errorMessage": ...}` like the runtime.
     pub fn execute(&self, name: &str, raw_input: &Value) -> Vec<ToolOutputPart> {
         let input = repair_input(name, raw_input);
-        let result: Result<Vec<ToolOutputPart>, ToolError> = match name {
-            "read_files" => {
-                files::read_files(&self.project_root, &input, self.windowed_file_reads)
-            }
-            "list_directory" => list_directory_call(&self.project_root, &input),
-            "glob" => glob_call(&self.project_root, &input),
-            "write_file" => edit::write_file(&self.project_root, &input),
-            "str_replace" => edit::str_replace(&self.project_root, &input),
-            "apply_patch" => edit::apply_patch(&self.project_root, &input),
-            "run_terminal_command" => terminal::run_terminal_command(&self.project_root, &input),
-            "run_file_change_hooks" => Ok(terminal::run_file_change_hooks(&input)),
-            "code_search" => code_search::code_search(&self.project_root, &input),
-            _ => Err(ToolError::new(format!("Unknown tool: {name}"))),
-        };
-        match result {
+        match self.execute_local(name, &input) {
             Ok(parts) => parts,
+            Err(error) => vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))],
+        }
+    }
+
+    /// Execute a local or session tool call with the agent state attached.
+    pub fn execute_with_state(
+        &self,
+        state: &mut AgentState,
+        name: &str,
+        raw_input: &Value,
+        tool_names: &[String],
+    ) -> Vec<ToolOutputPart> {
+        let input = repair_input(name, raw_input);
+        match self.execute_local(name, &input) {
+            Ok(parts) => parts,
+            Err(error) if error.message.starts_with("Unknown tool:") => {
+                match session::execute_session_tool(
+                    state,
+                    name,
+                    &input,
+                    tool_names,
+                    &self.project_root,
+                ) {
+                    Some(Ok(parts)) => parts,
+                    Some(Err(error)) => {
+                        vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))]
+                    }
+                    None => vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))],
+                }
+            }
             Err(error) => vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))],
         }
     }
@@ -168,7 +207,14 @@ pub fn build_run_terminal_command_description(attribution: bool) -> String {
     body.trim().to_string()
 }
 
-/// The full tool list for a default agent.
+/// The local and session tool definitions together.
+pub fn all_tool_definitions() -> Vec<FunctionTool> {
+    let mut tools = tool_definitions();
+    tools.extend(session::session_tool_definitions());
+    tools
+}
+
+/// The local tool list.
 pub fn tool_definitions() -> Vec<FunctionTool> {
     vec![
         FunctionTool::new(
@@ -565,6 +611,67 @@ fn repair_run_terminal_command(input: &Value) -> Value {
     Value::Object(repaired)
 }
 
+fn repair_write_todos(input: &Value) -> Value {
+    let Some(object) = input.as_object() else {
+        return input.clone();
+    };
+    let mut repaired = object.clone();
+    if let Some(todos) = repaired.get("todos").cloned() {
+        repaired.insert("todos".to_string(), coerce_to_array(&todos));
+    }
+    Value::Object(repaired)
+}
+
+fn repair_ask_user(input: &Value) -> Value {
+    let Some(object) = input.as_object() else {
+        return input.clone();
+    };
+    let mut repaired = object.clone();
+    let Some(questions) = repaired.get("questions").cloned() else {
+        return Value::Object(repaired);
+    };
+    let questions = match coerce_to_array(&questions) {
+        Value::Array(items) => items,
+        other => vec![other],
+    };
+    let questions: Vec<Value> = questions
+        .into_iter()
+        .map(|question| {
+            let Value::Object(mut object) = question else {
+                return question;
+            };
+            if let Some(options) = object.get("options").cloned() {
+                object.insert("options".to_string(), coerce_to_array(&options));
+            }
+            Value::Object(object)
+        })
+        .collect();
+    repaired.insert("questions".to_string(), Value::Array(questions));
+    Value::Object(repaired)
+}
+
+fn repair_suggest_followups(input: &Value) -> Value {
+    let Some(object) = input.as_object() else {
+        return input.clone();
+    };
+    let mut repaired = object.clone();
+    if let Some(followups) = repaired.get("followups").cloned() {
+        repaired.insert("followups".to_string(), coerce_to_array(&followups));
+    }
+    Value::Object(repaired)
+}
+
+fn repair_render_ui(input: &Value) -> Value {
+    let Some(object) = input.as_object() else {
+        return input.clone();
+    };
+    let mut repaired = object.clone();
+    if let Some(widget) = repaired.get("widget").cloned() {
+        repaired.insert("widget".to_string(), coerce_to_object(&widget));
+    }
+    Value::Object(repaired)
+}
+
 fn repair_apply_patch(input: &Value) -> Value {
     let Some(object) = input.as_object() else {
         return input.clone();
@@ -586,6 +693,10 @@ pub fn repair_input(name: &str, input: &Value) -> Value {
         "str_replace" => repair_str_replace(input),
         "run_terminal_command" => repair_run_terminal_command(input),
         "apply_patch" => repair_apply_patch(input),
+        "write_todos" => repair_write_todos(input),
+        "ask_user" => repair_ask_user(input),
+        "suggest_followups" => repair_suggest_followups(input),
+        "render_ui" => repair_render_ui(input),
         _ => input.clone(),
     }
 }
