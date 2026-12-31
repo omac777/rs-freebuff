@@ -10,7 +10,6 @@ use crate::agent_state::AgentState;
 use crate::agent_template::{AgentTemplate, LocalAgentTemplates};
 use crate::agent_validation::assemble_local_agent_templates;
 use crate::file_context::ProjectFileContext;
-use crate::project_file_tree::FileTreeContext;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MainPromptError {
@@ -82,7 +81,7 @@ pub struct MainPromptLoopRequest {
     pub prompt_id: String,
     pub prompt_params: Option<Value>,
     pub fingerprint_id: Option<String>,
-    pub file_context: FileTreeContext,
+    pub file_context: ProjectFileContext,
     pub cost_mode: Option<String>,
     pub local_agent_templates: LocalAgentTemplates,
     pub user_input_id: String,
@@ -166,7 +165,6 @@ pub fn main_prompt(request: MainPromptRequest<'_>) -> Result<MainPromptResult, M
     main_agent_state.agent_type = Some(agent_type.clone());
 
     let user_input_id = prompt_id.clone();
-    let tree_context = file_context.file_tree_context();
     let outcome = runner.run(
         MainPromptLoopRequest {
             agent_state: main_agent_state,
@@ -177,7 +175,7 @@ pub fn main_prompt(request: MainPromptRequest<'_>) -> Result<MainPromptResult, M
             prompt_id,
             prompt_params,
             fingerprint_id,
-            file_context: tree_context,
+            file_context: file_context.clone(),
             cost_mode: cost_mode.map(str::to_string),
             local_agent_templates: local_agent_templates.clone(),
             user_input_id,

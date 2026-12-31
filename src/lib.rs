@@ -46,6 +46,7 @@ pub mod json_schema;
 pub mod login;
 pub mod loop_agent_steps;
 pub mod main_prompt;
+pub mod main_prompt_runner;
 pub mod loopback;
 pub mod nudges;
 pub mod launcher;
