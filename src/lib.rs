@@ -27,6 +27,8 @@ pub mod catalog_fetch;
 pub mod device_signing;
 pub mod model_catalog;
 pub mod compiled_models;
+pub mod freebuff_model_presets;
+pub mod freebuff_model_navigation;
 pub mod terminal_safe_text;
 pub mod model_request;
 pub mod project_profile;
