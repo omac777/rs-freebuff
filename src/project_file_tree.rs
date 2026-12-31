@@ -222,6 +222,38 @@ pub fn get_all_file_paths(nodes: &[FileTreeNode], base_path: &str) -> Vec<String
     out
 }
 
+/// All file nodes in a tree (directories are dropped).
+pub fn flatten_tree(nodes: &[FileTreeNode]) -> Vec<FileTreeNode> {
+    let mut out = Vec::new();
+    for node in nodes {
+        if node.kind == FileNodeKind::File {
+            out.push(node.clone());
+        } else {
+            out.extend(flatten_tree(&node.children));
+        }
+    }
+    out
+}
+
+/// File paths ordered by last read time, most recent first.
+pub fn get_last_read_file_paths(flattened_nodes: &[FileTreeNode], count: usize) -> Vec<String> {
+    let mut files: Vec<&FileTreeNode> = flattened_nodes
+        .iter()
+        .filter(|node| node.last_read_time.is_some())
+        .collect();
+    files.sort_by(|left, right| {
+        left.last_read_time
+            .partial_cmp(&right.last_read_time)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    files.reverse();
+    files
+        .into_iter()
+        .take(count)
+        .map(|node| node.file_path.clone())
+        .collect()
+}
+
 pub fn print_file_tree(nodes: &[FileTreeNode], depth: usize) -> String {
     let mut result = String::new();
     let indentation = " ".repeat(depth);

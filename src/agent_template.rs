@@ -159,6 +159,10 @@ impl AgentTemplate {
         self.string("handleSteps")
     }
 
+    pub fn spawnable_agents_in_system_prompt(&self) -> bool {
+        self.bool_or_false("spawnableAgentsInSystemPrompt")
+    }
+
     pub fn compact_context_max_length(&self) -> Option<usize> {
         self.raw
             .get("compactContext")

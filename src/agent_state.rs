@@ -67,6 +67,7 @@ pub struct AgentState {
     pub tool_outputs: Vec<(String, BTreeMap<String, String>)>,
     pub subgoals: BTreeMap<String, Subgoal>,
     pub context_token_baseline: Option<u64>,
+    pub steps_remaining: Option<u32>,
     pub credits_used: u64,
     pub direct_credits_used: u64,
 }
