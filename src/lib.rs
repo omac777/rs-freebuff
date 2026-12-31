@@ -32,6 +32,7 @@ pub mod freebuff_model_navigation;
 pub mod settings;
 pub mod freebuff_catalog_store;
 pub mod freebuff_model_store;
+pub mod freebuff_session_pools;
 pub mod terminal_safe_text;
 pub mod model_request;
 pub mod project_profile;

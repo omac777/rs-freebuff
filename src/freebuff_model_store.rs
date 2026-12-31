@@ -8,6 +8,11 @@ use std::path::Path;
 
 use crate::compiled_models::{resolve_available_freebuff_model, DEFAULT_FREEBUFF_MODEL_ID};
 use crate::freebuff_catalog_store::FreebuffModelDirectory;
+use crate::freebuff_model_presets::{
+    get_freebuff_model_presets, FreebuffModelPresetId, FreebuffModelPresetParams,
+    FreebuffPresetModel,
+};
+use crate::freebuff_session_pools::{get_freebuff_model_meter, FreebuffFreebucksInfo};
 use crate::settings::{
     load_freebuff_catalog_reasoning_efforts, load_freebuff_model_key_preference,
     load_freebuff_model_preference, load_freebuff_reasoning_efforts,
@@ -144,6 +149,61 @@ impl FreebuffModelStore {
         directory: &FreebuffModelDirectory,
     ) -> Option<String> {
         self.reasoning_effort_for_model(directory, &self.selected_model)
+    }
+}
+
+/// The Desktop and Web slider's Balanced stop, or the catalog recommendation
+/// when the meter cannot start it.
+pub fn freebuff_default_model_for_session(
+    directory: &FreebuffModelDirectory,
+    access_tier: Option<&str>,
+    is_subscriber: bool,
+    freebucks: Option<Option<&FreebuffFreebucksInfo>>,
+    now_ms: i64,
+) -> String {
+    let balance = freebucks.flatten().map(|info| info.balance).unwrap_or(0.0);
+    let catalog_models: Option<Vec<FreebuffPresetModel>> =
+        directory.catalog_mode().map(|_| {
+            directory
+                .picker_models(access_tier, is_subscriber)
+                .into_iter()
+                .map(|model| FreebuffPresetModel {
+                    available: Some(!directory.plan_required(
+                        &model.id,
+                        is_subscriber,
+                        access_tier,
+                    )),
+                    id: model.id,
+                    display_name: model.display_name,
+                    ..Default::default()
+                })
+                .collect()
+        });
+    let recommended = directory.recommended_model_id(access_tier);
+    let params = FreebuffModelPresetParams {
+        access_tier,
+        is_subscriber,
+        balance,
+        pricing: None,
+        models: catalog_models.as_deref(),
+        recommended_model_id: directory
+            .catalog_mode()
+            .map(|_| recommended.as_str()),
+        chat_mode: false,
+    };
+    let presets = get_freebuff_model_presets(&params);
+    let balanced = presets
+        .iter()
+        .find(|preset| preset.id == FreebuffModelPresetId::Balanced)
+        .cloned();
+    let Some(balanced) = balanced else {
+        return recommended;
+    };
+    let model = directory.resolve_selection(Some(&balanced.model_id));
+    if get_freebuff_model_meter(Some(&model), freebucks, None, None, now_ms).can_start {
+        model
+    } else {
+        recommended
     }
 }
 
