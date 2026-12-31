@@ -10,6 +10,7 @@ pub mod agent_state;
 pub mod agent_template;
 pub mod agent_validation;
 pub mod agent_stream;
+pub mod async_http;
 pub mod archive;
 pub mod args;
 pub mod cache_debug;

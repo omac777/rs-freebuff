@@ -351,31 +351,65 @@ fn apply_error_chunk(error: &Value) -> String {
     error.to_string()
 }
 
-/// Consume an SSE chat-completions stream and assemble the whole turn.
-pub fn consume_sse_stream<R: Read, F: FnMut(AgentStreamEvent)>(
-    mut reader: R,
-    mut on_event: F,
-) -> Result<TurnResult, AgentStreamError> {
-    let mut decoder = SseDecoder::new();
-    let mut result = TurnResult {
-        text: String::new(),
-        reasoning: String::new(),
-        tool_calls: Vec::new(),
-        finish_reason: None,
-        usage: None,
-        response_id: None,
-        model: None,
-        created: None,
-    };
-    let mut calls: Vec<Option<PartialToolCall>> = Vec::new();
-    let mut is_first_chunk = true;
+/// Incremental SSE chat-completions stream assembler. Works with any byte
+/// source, sync or async.
+pub struct ChatStreamAssembler {
+    decoder: SseDecoder,
+    result: TurnResult,
+    calls: Vec<Option<PartialToolCall>>,
+    is_first_chunk: bool,
+}
 
-    let process_events = |events: Vec<SseEvent>,
-                              result: &mut TurnResult,
-                              calls: &mut Vec<Option<PartialToolCall>>,
-                              is_first_chunk: &mut bool,
-                              on_event: &mut F|
-     -> Result<bool, AgentStreamError> {
+impl ChatStreamAssembler {
+    pub fn new() -> Self {
+        Self {
+            decoder: SseDecoder::new(),
+            result: TurnResult {
+                text: String::new(),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                finish_reason: None,
+                usage: None,
+                response_id: None,
+                model: None,
+                created: None,
+            },
+            calls: Vec::new(),
+            is_first_chunk: true,
+        }
+    }
+
+    pub fn result(&self) -> &TurnResult {
+        &self.result
+    }
+
+    pub fn into_result(self) -> TurnResult {
+        self.result
+    }
+
+    /// Feed raw response bytes. Returns `true` when the stream reached `[DONE]`.
+    pub fn push_bytes<F: FnMut(AgentStreamEvent) + ?Sized>(
+        &mut self,
+        bytes: &[u8],
+        on_event: &mut F,
+    ) -> Result<bool, AgentStreamError> {
+        let events = self.decoder.push(bytes);
+        self.process_events(events, on_event)
+    }
+
+    /// Flush pending lines and unfinished tool calls at end of stream.
+    pub fn finish<F: FnMut(AgentStreamEvent) + ?Sized>(&mut self, on_event: &mut F) -> TurnResult {
+        let events = self.decoder.finish();
+        let _ = self.process_events(events, on_event);
+        finish_result(&mut self.result, &mut self.calls, on_event);
+        std::mem::replace(&mut self.result, Self::new().result)
+    }
+
+    fn process_events<F: FnMut(AgentStreamEvent) + ?Sized>(
+        &mut self,
+        events: Vec<SseEvent>,
+        on_event: &mut F,
+    ) -> Result<bool, AgentStreamError> {
         for event in events {
             let data = event.data.trim();
             if data.is_empty() {
@@ -390,14 +424,14 @@ pub fn consume_sse_stream<R: Read, F: FnMut(AgentStreamEvent)>(
             if let Some(error) = chunk.get("error") {
                 return Err(AgentStreamError::StreamError(apply_error_chunk(error)));
             }
-            if *is_first_chunk {
-                *is_first_chunk = false;
+            if self.is_first_chunk {
+                self.is_first_chunk = false;
                 let id = chunk.get("id").and_then(Value::as_str).map(str::to_string);
                 let model = chunk.get("model").and_then(Value::as_str).map(str::to_string);
                 let created = chunk.get("created").and_then(Value::as_i64);
-                result.response_id = id.clone();
-                result.model = model.clone();
-                result.created = created;
+                self.result.response_id = id.clone();
+                self.result.model = model.clone();
+                self.result.created = created;
                 on_event(AgentStreamEvent::ResponseMetadata { id, model, created });
             }
             if let Some(usage) = chunk.get("usage").filter(|value| !value.is_null()) {
@@ -412,7 +446,7 @@ pub fn consume_sse_stream<R: Read, F: FnMut(AgentStreamEvent)>(
                         .pointer("/completion_tokens_details/reasoning_tokens")
                         .and_then(Value::as_u64),
                 };
-                result.usage = Some(usage.clone());
+                self.result.usage = Some(usage.clone());
                 on_event(AgentStreamEvent::Usage(usage));
             }
             let choice = chunk
@@ -423,7 +457,7 @@ pub fn consume_sse_stream<R: Read, F: FnMut(AgentStreamEvent)>(
                 .and_then(|choice| choice.get("finish_reason"))
                 .and_then(Value::as_str)
             {
-                result.finish_reason = Some(reason.to_string());
+                self.result.finish_reason = Some(reason.to_string());
                 on_event(AgentStreamEvent::Finish {
                     reason: reason.to_string(),
                 });
@@ -436,7 +470,7 @@ pub fn consume_sse_stream<R: Read, F: FnMut(AgentStreamEvent)>(
                 .or_else(|| delta.get("reasoning"))
                 .and_then(Value::as_str);
             if let Some(text) = reasoning.filter(|text| !text.is_empty()) {
-                result.reasoning.push_str(text);
+                self.result.reasoning.push_str(text);
                 on_event(AgentStreamEvent::ReasoningDelta(text.to_string()));
             }
             if let Some(text) = delta
@@ -444,7 +478,7 @@ pub fn consume_sse_stream<R: Read, F: FnMut(AgentStreamEvent)>(
                 .and_then(Value::as_str)
                 .filter(|text| !text.is_empty())
             {
-                result.text.push_str(text);
+                self.result.text.push_str(text);
                 on_event(AgentStreamEvent::TextDelta(text.to_string()));
             }
             let Some(tool_deltas) = delta.get("tool_calls").and_then(Value::as_array) else {
@@ -455,9 +489,9 @@ pub fn consume_sse_stream<R: Read, F: FnMut(AgentStreamEvent)>(
                     .get("index")
                     .and_then(Value::as_u64)
                     .map(|index| index as usize)
-                    .unwrap_or_else(|| infer_tool_call_index(calls, tool_delta));
-                while calls.len() <= index {
-                    calls.push(None);
+                    .unwrap_or_else(|| infer_tool_call_index(&self.calls, tool_delta));
+                while self.calls.len() <= index {
+                    self.calls.push(None);
                 }
                 let function = tool_delta.get("function");
                 let delta_name = function
@@ -466,7 +500,7 @@ pub fn consume_sse_stream<R: Read, F: FnMut(AgentStreamEvent)>(
                 let delta_arguments = function
                     .and_then(|function| function.get("arguments"))
                     .and_then(Value::as_str);
-                if calls[index].is_none() {
+                if self.calls[index].is_none() {
                     let Some(name) = delta_name else {
                         return Err(AgentStreamError::InvalidResponseData(
                             "Expected 'function.name' to be a string.".to_string(),
@@ -478,7 +512,7 @@ pub fn consume_sse_stream<R: Read, F: FnMut(AgentStreamEvent)>(
                         .filter(|id| !id.is_empty())
                         .map(str::to_string)
                         .unwrap_or_else(|| Uuid::new_v4().to_string());
-                    calls[index] = Some(PartialToolCall {
+                    self.calls[index] = Some(PartialToolCall {
                         id: id.clone(),
                         name: name.to_string(),
                         arguments: String::new(),
@@ -489,7 +523,7 @@ pub fn consume_sse_stream<R: Read, F: FnMut(AgentStreamEvent)>(
                         name: name.to_string(),
                     });
                     if let Some(arguments) = delta_arguments {
-                        if let Some(call) = calls[index].as_mut() {
+                        if let Some(call) = self.calls[index].as_mut() {
                             call.arguments.push_str(arguments);
                         }
                         on_event(AgentStreamEvent::ToolInputDelta {
@@ -498,7 +532,7 @@ pub fn consume_sse_stream<R: Read, F: FnMut(AgentStreamEvent)>(
                         });
                     }
                 } else {
-                    let call = calls[index].as_mut().expect("call exists");
+                    let call = self.calls[index].as_mut().expect("call exists");
                     if call.has_finished {
                         continue;
                     }
@@ -510,11 +544,12 @@ pub fn consume_sse_stream<R: Read, F: FnMut(AgentStreamEvent)>(
                         });
                     }
                 }
-                let finished_ready = calls[index].as_ref().filter(|call| {
-                    !call.has_finished && is_parsable_json(&call.arguments)
-                }).cloned();
+                let finished_ready = self.calls[index]
+                    .as_ref()
+                    .filter(|call| !call.has_finished && is_parsable_json(&call.arguments))
+                    .cloned();
                 if let Some(call) = finished_ready {
-                    call_finished(&call, result, calls, index)?;
+                    call_finished(&call, &mut self.result, &mut self.calls, index)?;
                     on_event(AgentStreamEvent::ToolCall {
                         id: call.id,
                         name: call.name,
@@ -524,8 +559,21 @@ pub fn consume_sse_stream<R: Read, F: FnMut(AgentStreamEvent)>(
             }
         }
         Ok(false)
-    };
+    }
+}
 
+impl Default for ChatStreamAssembler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Consume an SSE chat-completions stream and assemble the whole turn.
+pub fn consume_sse_stream<R: Read, F: FnMut(AgentStreamEvent)>(
+    mut reader: R,
+    mut on_event: F,
+) -> Result<TurnResult, AgentStreamError> {
+    let mut assembler = ChatStreamAssembler::new();
     let mut buffer = [0u8; 8192];
     loop {
         let read = match reader.read(&mut buffer) {
@@ -534,28 +582,11 @@ pub fn consume_sse_stream<R: Read, F: FnMut(AgentStreamEvent)>(
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(AgentStreamError::Io(error.to_string())),
         };
-        let events = decoder.push(&buffer[..read]);
-        if process_events(
-            events,
-            &mut result,
-            &mut calls,
-            &mut is_first_chunk,
-            &mut on_event,
-        )? {
-            finish_result(&mut result, &mut calls, &mut on_event);
-            return Ok(result);
+        if assembler.push_bytes(&buffer[..read], &mut on_event)? {
+            return Ok(assembler.finish(&mut on_event));
         }
     }
-    let events = decoder.finish();
-    let _ = process_events(
-        events,
-        &mut result,
-        &mut calls,
-        &mut is_first_chunk,
-        &mut on_event,
-    )?;
-    finish_result(&mut result, &mut calls, &mut on_event);
-    Ok(result)
+    Ok(assembler.finish(&mut on_event))
 }
 
 fn call_finished(
@@ -578,7 +609,7 @@ fn call_finished(
     Ok(())
 }
 
-fn finish_result<F: FnMut(AgentStreamEvent)>(
+fn finish_result<F: FnMut(AgentStreamEvent) + ?Sized>(
     result: &mut TurnResult,
     calls: &mut [Option<PartialToolCall>],
     on_event: &mut F,
