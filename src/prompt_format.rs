@@ -133,23 +133,23 @@ fn last_user_input(agent_state: &AgentState) -> Option<String> {
     Some(parse_user_message(text).unwrap_or_else(|| unwrap_steering_text(text)))
 }
 
-fn template_for(
+async fn template_for(
     registry: &AgentTemplateRegistry,
     agent_type: Option<&str>,
 ) -> Option<AgentTemplate> {
     let agent_type = agent_type?;
-    registry.get_agent_template(agent_type).ok().flatten()
+    registry.get_agent_template(agent_type).await.ok().flatten()
 }
 
 /// Replace every `{CODEBUFF_*}` placeholder in `prompt` with its current value.
-pub fn format_prompt(
+pub async fn format_prompt(
     prompt: &str,
     file_context: &ProjectFileContext,
     agent_state: &AgentState,
     agent_templates: &AgentTemplateRegistry,
     initial_agent_prompt: Option<&str>,
 ) -> String {
-    let agent_template = template_for(agent_templates, agent_state.agent_type.as_deref());
+    let agent_template = template_for(agent_templates, agent_state.agent_type.as_deref()).await;
     let last_user_input = last_user_input(agent_state).unwrap_or_default();
     let values: [String; 13] = [
         agent_template
@@ -229,13 +229,13 @@ pub fn build_agent_tool_input_schema(agent_template: &AgentTemplate) -> Value {
 
 /// Build tool definitions for spawnable agents: the model can call an agent
 /// directly as a tool. Agent IDs stay hyphenated; tool names use underscores.
-pub fn build_agent_tool_set(
+pub async fn build_agent_tool_set(
     registry: &AgentTemplateRegistry,
     spawnable_agents: &[String],
 ) -> Vec<FunctionTool> {
     let mut tools = Vec::new();
     for agent_type in spawnable_agents {
-        let Ok(Some(agent_template)) = registry.get_agent_template(agent_type) else {
+        let Ok(Some(agent_template)) = registry.get_agent_template(agent_type).await else {
             continue;
         };
         let tool_name = get_agent_tool_name(agent_type);
@@ -315,27 +315,25 @@ fn build_single_agent_description(agent_type: &str, agent_template: Option<&Agen
 
 /// The full spawnable agents spec, for subagents that inherit the parent's
 /// system prompt.
-pub fn build_full_spawnable_agents_spec(
+pub async fn build_full_spawnable_agents_spec(
     spawnable_agents: &[String],
     agent_templates: &AgentTemplateRegistry,
 ) -> String {
     if spawnable_agents.is_empty() {
         return String::new();
     }
-    let agents_description = spawnable_agents
-        .iter()
-        .map(|agent_type| {
-            let template = template_for(agent_templates, Some(agent_type.as_str()));
-            build_single_agent_description(agent_type, template.as_ref())
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    let mut descriptions = Vec::new();
+    for agent_type in spawnable_agents {
+        let template = template_for(agent_templates, Some(agent_type.as_str())).await;
+        descriptions.push(build_single_agent_description(agent_type, template.as_ref()));
+    }
+    let agents_description = descriptions.join("\n\n");
     format!(
         "You are a subagent that can only spawn the following agents using the spawn_agents tool:\n\n{agents_description}"
     )
 }
 
-fn spawnable_agents_list(
+async fn spawnable_agents_list(
     agent_template: &AgentTemplate,
     agent_templates: &AgentTemplateRegistry,
     heading: &str,
@@ -344,24 +342,22 @@ fn spawnable_agents_list(
     if agents.is_empty() {
         return String::new();
     }
-    let descriptions = agents
-        .iter()
-        .map(|agent_type| {
-            let template = template_for(agent_templates, Some(agent_type.as_str()));
-            match template.as_ref().and_then(|template| template.spawner_prompt()) {
-                Some(prompt) => format!("- {agent_type}: {prompt}"),
-                None => format!("- {agent_type}"),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let mut lines = Vec::new();
+    for agent_type in &agents {
+        let template = template_for(agent_templates, Some(agent_type.as_str())).await;
+        match template.as_ref().and_then(|template| template.spawner_prompt()) {
+            Some(prompt) => lines.push(format!("- {agent_type}: {prompt}")),
+            None => lines.push(format!("- {agent_type}")),
+        }
+    }
+    let descriptions = lines.join("\n");
     format!("\n\n{heading}\n\n{descriptions}")
 }
 
 /// Build one of an agent template's prompts (`systemPrompt`,
 /// `instructionsPrompt`, `stepPrompt`) with placeholders, spawnable agents,
 /// and output schema guidance applied.
-pub fn get_agent_prompt(
+pub async fn get_agent_prompt(
     agent_template: &AgentTemplate,
     prompt_type: PromptType,
     file_context: &ProjectFileContext,
@@ -374,13 +370,11 @@ pub fn get_agent_prompt(
         PromptType::InstructionsPrompt => agent_template.instructions_prompt().to_string(),
         PromptType::StepPrompt => agent_template.step_prompt().to_string(),
     };
-    let mut prompt = format_prompt(
-        &prompt_value,
-        file_context,
-        agent_state,
-        agent_templates,
-        None,
-    );
+    let mut prompt = format_prompt(&prompt_value,
+    file_context,
+    agent_state,
+    agent_templates,
+    None,).await;
     let mut addendum = String::new();
 
     let list_in_system_prompt = agent_template
@@ -395,11 +389,14 @@ pub fn get_agent_prompt(
     }
 
     if prompt_type == PromptType::SystemPrompt && list_in_system_prompt {
-        addendum.push_str(&spawnable_agents_list(
-            agent_template,
-            agent_templates,
-            "# Agents you can spawn",
-        ));
+        addendum.push_str(
+            &spawnable_agents_list(
+                agent_template,
+                agent_templates,
+                "# Agents you can spawn",
+            )
+            .await,
+        );
     }
 
     if prompt_type == PromptType::InstructionsPrompt && agent_state.agent_type.is_some() {
@@ -415,15 +412,18 @@ pub fn get_agent_prompt(
                 "\n\nYou are a subagent that only has access to the following tools: {tools}. Previously referenced tools in the conversation may have only been available to the parent agent. Do not attempt to use any other tools besides these listed here. You will only get tool errors if you do."
             ));
             if !spawnable_agents.is_empty() {
-                let spec = build_full_spawnable_agents_spec(&spawnable_agents, agent_templates);
+                let spec = build_full_spawnable_agents_spec(&spawnable_agents, agent_templates).await;
                 addendum.push_str(&format!("\n\n{spec}"));
             }
         } else if !list_in_system_prompt {
-            addendum.push_str(&spawnable_agents_list(
-                agent_template,
-                agent_templates,
-                "You can spawn the following agents:",
-            ));
+            addendum.push_str(
+                &spawnable_agents_list(
+                    agent_template,
+                    agent_templates,
+                    "You can spawn the following agents:",
+                )
+                .await,
+            );
         }
 
         if let Some(output_schema) = agent_template.output_schema() {
@@ -496,54 +496,50 @@ mod tests {
         context
     }
 
-    #[test]
-    fn placeholders_and_variables_are_filled() {
+    #[tokio::test]
+    async fn placeholders_and_variables_are_filled() {
         let registry = test_registry();
         let file_context = test_context();
         let mut state = AgentState::new("agent");
         state.agent_type = Some("file-picker".into());
         state.steps_remaining = Some(5);
-        let rendered = format_prompt(
-            "Name {CODEBUFF_AGENT_NAME} date {CODEBUFF_CURRENT_DATE} steps {CODEBUFF_REMAINING_STEPS} root {CODEBUFF_PROJECT_ROOT}",
-            &file_context,
-            &state,
-            &registry,
-            None,
-        );
+        let rendered = format_prompt("Name {CODEBUFF_AGENT_NAME} date {CODEBUFF_CURRENT_DATE} steps {CODEBUFF_REMAINING_STEPS} root {CODEBUFF_PROJECT_ROOT}",
+        &file_context,
+        &state,
+        &registry,
+        None,).await;
         assert!(rendered.starts_with("Name File Picker date "));
         assert!(rendered.contains("steps 5 root /tmp/project"));
-        let unknown = format_prompt("{CODEBUFF_AGENT_NAME}", &file_context, &AgentState::new("a"), &registry, None);
+        let unknown = format_prompt("{CODEBUFF_AGENT_NAME}", &file_context, &AgentState::new("a"), &registry, None).await;
         assert_eq!(unknown, "Buffy");
         let instructions = project_instructions(&file_context);
         assert!(instructions.starts_with(PROJECT_INSTRUCTIONS_HEADER));
         assert!(instructions.contains("```AGENTS.md\nBe nice.\n```"));
     }
 
-    #[test]
-    fn user_prompt_placeholder_reads_tagged_user_messages() {
+    #[tokio::test]
+    async fn user_prompt_placeholder_reads_tagged_user_messages() {
         let registry = test_registry();
         let file_context = test_context();
         let mut state = AgentState::new("agent");
         state.message_history = vec![
             json!({"role": "user", "content": [{"type": "text", "text": "<user_message>fix \"bugs\"</user_message>"}], "tags": ["USER_PROMPT"]}),
         ];
-        let rendered = format_prompt(
-            "Q: {CODEBUFF_USER_INPUT_PROMPT}",
-            &file_context,
-            &state,
-            &registry,
-            None,
-        );
+        let rendered = format_prompt("Q: {CODEBUFF_USER_INPUT_PROMPT}",
+        &file_context,
+        &state,
+        &registry,
+        None,).await;
         assert_eq!(rendered, "Q: fix \\\"bugs\\\"");
     }
 
-    #[test]
-    fn agent_prompts_add_spawnable_agents_and_output_schema() {
+    #[tokio::test]
+    async fn agent_prompts_add_spawnable_agents_and_output_schema() {
         let registry = test_registry();
         let file_context = test_context();
         let mut state = AgentState::new("agent");
         state.agent_type = Some("base".into());
-        let base = registry.get_agent_template("base").unwrap().unwrap();
+        let base = registry.get_agent_template("base").await.unwrap().unwrap();
         let system = get_agent_prompt(
             &base,
             PromptType::SystemPrompt,
@@ -552,6 +548,7 @@ mod tests {
             &registry,
             false,
         )
+        .await
         .unwrap();
         assert!(system.contains("You are Buffy on "));
         assert!(system.contains("Steps: undefined"));
@@ -563,6 +560,7 @@ mod tests {
             &registry,
             false,
         )
+        .await
         .unwrap();
         assert!(instructions.contains("You can spawn the following agents:"));
         assert!(instructions.contains("- file-picker: Find files"));
@@ -574,10 +572,11 @@ mod tests {
             &registry,
             false,
         )
+        .await
         .unwrap();
         assert_eq!(step, "<system_reminder>Keep going</system_reminder>");
 
-        let picker = registry.get_agent_template("file-picker").unwrap().unwrap();
+        let picker = registry.get_agent_template("file-picker").await.unwrap().unwrap();
         let picker_instructions = get_agent_prompt(
             &picker,
             PromptType::InstructionsPrompt,
@@ -586,6 +585,7 @@ mod tests {
             &registry,
             true,
         )
+        .await
         .unwrap();
         assert!(picker_instructions.contains("only has access to the following tools: none."));
         assert!(picker_instructions.contains("## Output Schema"));
@@ -593,10 +593,10 @@ mod tests {
         assert!(!picker_instructions.contains("$schema"));
     }
 
-    #[test]
-    fn spawnable_agent_spec_lists_descriptions() {
+    #[tokio::test]
+    async fn spawnable_agent_spec_lists_descriptions() {
         let registry = test_registry();
-        let spec = build_full_spawnable_agents_spec(&["file-picker".to_string()], &registry);
+        let spec = build_full_spawnable_agents_spec(&["file-picker".to_string()], &registry).await;
         assert!(spec.starts_with("You are a subagent that can only spawn the following agents using the spawn_agents tool:"));
         assert!(spec.contains("- file-picker: Find files"));
         assert!(spec.contains("This agent can see the current message history."));

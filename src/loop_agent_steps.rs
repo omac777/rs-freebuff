@@ -392,6 +392,7 @@ pub async fn loop_agent_steps(
             &registry,
             false,
         )
+        .await
         .unwrap_or_default()
     };
     let instructions_prompt = get_agent_prompt(
@@ -402,6 +403,7 @@ pub async fn loop_agent_steps(
         &registry,
         use_parent_tools,
     )
+    .await
     .unwrap_or_default();
 
     let tools: Vec<FunctionTool> = if use_parent_tools {
@@ -410,7 +412,8 @@ pub async fn loop_agent_steps(
         let agent_tools = build_agent_tool_set(
             &registry,
             &model_spawnable_agents(&template),
-        );
+        )
+        .await;
         build_tool_set(
             &tool_names,
             template
@@ -545,7 +548,8 @@ pub async fn loop_agent_steps(
             &agent_state,
             &registry,
             false,
-        );
+        )
+        .await;
 
         let fixed_token_count = count_tokens(&system)
             + count_tokens_json(&tools_for_token_count)

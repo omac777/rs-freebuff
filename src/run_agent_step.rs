@@ -292,7 +292,8 @@ pub async fn run_agent_step(params: RunAgentStepParams<'_>) -> Result<RunAgentSt
         &agent_state,
         &registry,
         false,
-    );
+    )
+    .await;
 
     let mut history = expire_messages(&agent_state.message_history, "agentStep");
     history = drop_unanswered_tool_calls(&history);

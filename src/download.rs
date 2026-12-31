@@ -2,8 +2,6 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::future::Future;
-use std::sync::OnceLock;
 use std::path::Path;
 use std::time::Duration;
 
@@ -131,24 +129,6 @@ fn remove_file_if_present(path: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
-}
-
-static DOWNLOAD_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-
-fn download_runtime() -> &'static tokio::runtime::Runtime {
-    DOWNLOAD_RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("download tokio runtime")
-    })
-}
-
-/// Run a download HTTP future from a sync caller. Callers must not hold a
-/// Tokio runtime on the current thread.
-pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
-    download_runtime().block_on(future)
 }
 
 fn build_client<E: Fn(&str) -> Option<String>>(

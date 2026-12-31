@@ -223,7 +223,6 @@ impl ToolExecutor {
                 let mut store = self.proposed.lock().unwrap_or_else(|e| e.into_inner());
                 propose::propose_str_replace(&mut store, &self.run_id, &self.project_root, input)
             }
-            "lookup_agent_info" => lookup::lookup_agent_info(&self.agent_registry, input),
             _ => Err(ToolError::new(format!("Unknown tool: {name}"))),
         }
     }
@@ -249,6 +248,12 @@ impl ToolExecutor {
         let input = repair_input(name, raw_input);
         if name == "read_url" {
             return match read_url::read_url_call(&input).await {
+                Ok(parts) => parts,
+                Err(error) => vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))],
+            };
+        }
+        if name == "lookup_agent_info" {
+            return match lookup::lookup_agent_info(&self.agent_registry, &input).await {
                 Ok(parts) => parts,
                 Err(error) => vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))],
             };
@@ -290,6 +295,12 @@ impl ToolExecutor {
                 Err(error) => vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))],
             };
         }
+        if name == "lookup_agent_info" {
+            return match lookup::lookup_agent_info(&self.agent_registry, &input).await {
+                Ok(parts) => parts,
+                Err(error) => vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))],
+            };
+        }
         match self.execute_local(name, &input) {
             Ok(parts) => parts,
             Err(error) if error.message.starts_with("Unknown tool:") => {
@@ -307,7 +318,7 @@ impl ToolExecutor {
                         }
                     };
                 }
-                if let Some(result) = self.execute_spawn_tool(state, name, &input, tool_names) {
+                if let Some(result) = self.execute_spawn_tool(state, name, &input, tool_names).await {
                     return match result {
                         Ok(parts) => parts,
                         Err(error) => {
@@ -329,7 +340,8 @@ impl ToolExecutor {
         }
     }
     /// Dispatch a spawn tool when a spawn runtime is configured.
-    fn execute_spawn_tool(
+    #[allow(clippy::await_holding_lock)]
+    async fn execute_spawn_tool(
         &self,
         state: &mut AgentState,
         name: &str,
@@ -339,6 +351,18 @@ impl ToolExecutor {
         if !matches!(name, "spawn_agents" | "spawn_agent_inline") {
             return None;
         }
+        let parent_template = match state.agent_type.as_deref() {
+            Some(agent_type) => self
+                .agent_registry
+                .get_agent_template(agent_type)
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        }
+        .unwrap_or_else(|| {
+            AgentTemplate::new(json!({"id": state.agent_type.clone().unwrap_or_default()}))
+        });
         let runtime = self.spawn_runtime.as_ref()?;
         let mut runtime = runtime
             .lock()
@@ -348,18 +372,6 @@ impl ToolExecutor {
             state: spawn_state,
             event_sink,
         } = &mut *runtime;
-        let parent_template = state
-            .agent_type
-            .as_deref()
-            .and_then(|agent_type| {
-                self.agent_registry
-                    .get_agent_template(agent_type)
-                    .ok()
-                    .flatten()
-            })
-            .unwrap_or_else(|| {
-                AgentTemplate::new(json!({"id": state.agent_type.clone().unwrap_or_default()}))
-            });
         let parent_tools = self.parent_function_tools(state, tool_names);
         let current_assistant_messages = crate::agent_output::get_last_assistant_turn_messages(&state.message_history);
         let parent_system_prompt = (!state.system_prompt.is_empty()).then(|| state.system_prompt.clone());
@@ -386,7 +398,8 @@ impl ToolExecutor {
                 user_input_id: &user_input_id,
                 parent_system_prompt: parent_system_prompt.as_deref(),
                 parent_tools: &parent_tools,
-            });
+            })
+            .await;
             Some(Ok(parts))
         } else {
             Some(spawn_agents::handle_spawn_agent_inline(
@@ -404,7 +417,8 @@ impl ToolExecutor {
                     parent_system_prompt: parent_system_prompt.as_deref().unwrap_or(""),
                     parent_tools: &parent_tools,
                 },
-            ))
+            )
+            .await)
         }
     }
 

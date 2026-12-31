@@ -101,7 +101,7 @@ fn is_tool_name(name: &str) -> bool {
 
 /// Validate the requested agent type against the parent's spawnable list and
 /// load its template from the registry.
-pub fn validate_and_get_agent_template(
+pub async fn validate_and_get_agent_template(
     registry: &AgentTemplateRegistry,
     agent_type_str: &str,
     parent_agent_template: &AgentTemplate,
@@ -123,8 +123,7 @@ pub fn validate_and_get_agent_template(
         ));
     };
 
-    let template = registry
-        .get_agent_template(&agent_type)
+    let template = registry.get_agent_template(&agent_type).await
         .map_err(|error| ToolError::new(error.to_string()))?;
     let Some(template) = template else {
         return Err(tool_error(
@@ -286,8 +285,8 @@ mod tests {
             .with_local_templates(templates)
     }
 
-    #[test]
-    fn root_only_refusal_applies_to_children_except_own_pruner() {
+    #[tokio::test]
+    async fn root_only_refusal_applies_to_children_except_own_pruner() {
         let mut child = AgentState::new("child");
         child.parent_id = Some("parent".into());
         assert!(root_only_spawn_refusal(false, &child, "spawn_agents", None).is_none());
@@ -312,8 +311,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn matching_spawn_honors_versions_and_publishers() {
+    #[tokio::test]
+    async fn matching_spawn_honors_versions_and_publishers() {
         let spawnable = vec!["researcher@1.0.0".to_string(), "codebuff/file-picker".to_string()];
         assert_eq!(
             get_matching_spawn(&spawnable, "researcher"),
@@ -327,26 +326,26 @@ mod tests {
         assert_eq!(get_matching_spawn(&spawnable, "codebuff/other"), None);
     }
 
-    #[test]
-    fn template_validation_and_input_checks() {
+    #[tokio::test]
+    async fn template_validation_and_input_checks() {
         let registry = registry();
         let base = AgentTemplate::new(json!({"id": "base"}));
         let (template, agent_type) =
-            validate_and_get_agent_template(&registry, "researcher", &base).unwrap();
+            validate_and_get_agent_template(&registry, "researcher", &base).await.unwrap();
         assert_eq!(agent_type, "researcher");
         assert!(validate_agent_input(&template, &agent_type, Some(&json!("go")), None).is_ok());
         let error = validate_agent_input(&template, &agent_type, Some(&json!("")), None).unwrap_err();
         assert!(error.message.contains("Invalid prompt for agent researcher"));
 
         let restricted = AgentTemplate::new(json!({"id": "custom", "spawnableAgents": []}));
-        let error = validate_and_get_agent_template(&registry, "researcher", &restricted).unwrap_err();
+        let error = validate_and_get_agent_template(&registry, "researcher", &restricted).await.unwrap_err();
         assert!(error.message.contains("is not allowed to spawn"));
-        let as_tool = validate_and_get_agent_template(&registry, "read_files", &base).unwrap_err();
+        let as_tool = validate_and_get_agent_template(&registry, "read_files", &base).await.unwrap_err();
         assert!(as_tool.message.contains("is a tool, not an agent"));
     }
 
-    #[test]
-    fn child_state_inherits_history_before_the_spawn_call() {
+    #[tokio::test]
+    async fn child_state_inherits_history_before_the_spawn_call() {
         let template = AgentTemplate::new(json!({"id": "researcher", "includeMessageHistory": true}));
         let mut parent = AgentState::new("parent");
         parent.message_history = vec![json!({"role": "user", "content": "hi"})];

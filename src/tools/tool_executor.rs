@@ -111,7 +111,7 @@ pub enum SpawnPrevalidation {
 
 /// Check each `spawn_agents` entry against the parent's spawnable list and the
 /// agent registry before the call streams to the client.
-pub fn prevalidate_spawn_agents_input(
+pub async fn prevalidate_spawn_agents_input(
     executor: &ToolExecutor,
     parent_template: &AgentTemplate,
     agents: &[Value],
@@ -148,7 +148,7 @@ pub fn prevalidate_spawn_agents_input(
             };
             agent_id_to_load = matching_spawn;
         }
-        match executor.agent_registry.get_agent_template(&agent_id_to_load) {
+        match executor.agent_registry.get_agent_template(&agent_id_to_load).await {
             Ok(Some(_)) => valid.push(agent.clone()),
             Ok(None) => errors.push(format!("Agent \"{agent_type_str}\" does not exist")),
             Err(_) => errors.push(format!("Agent \"{agent_type_str}\" could not be loaded")),
@@ -280,9 +280,9 @@ pub async fn execute_tool_call(
         && !spawn_refused
         && let Some(agents) = effective_input.get("agents").and_then(Value::as_array).cloned()
     {
-        let template = current_template(executor, state, request.agent_tool_names);
+        let template = current_template(executor, state, request.agent_tool_names).await;
         if let Some(template) = template {
-            match prevalidate_spawn_agents_input(executor, &template, &agents) {
+            match prevalidate_spawn_agents_input(executor, &template, &agents).await {
                 SpawnPrevalidation::AllValid(_) => {}
                 SpawnPrevalidation::AllInvalid(message) => {
                     on_event(ToolEvent::Error(message));
@@ -402,15 +402,13 @@ pub async fn execute_tool_call(
 }
 
 /// The template used for spawn pre-validation, found by its id when present.
-fn current_template(
+async fn current_template(
     executor: &ToolExecutor,
     state: &AgentState,
     _tool_names: &[String],
 ) -> Option<AgentTemplate> {
     let agent_type = state.agent_type.as_deref()?;
-    executor
-        .agent_registry
-        .get_agent_template(agent_type)
+    executor.agent_registry.get_agent_template(agent_type).await
         .ok()
         .flatten()
 }
@@ -463,8 +461,8 @@ mod tests {
         assert!(try_transform_agent_tool_call("other", &input, &["file-picker".to_string()]).is_none());
     }
 
-    #[test]
-    fn spawn_prevalidation_splits_valid_and_invalid_entries() {
+    #[tokio::test]
+    async fn spawn_prevalidation_splits_valid_and_invalid_entries() {
         let executor = executor_with_agents();
         let base = AgentTemplate::new(json!({"id": "base"}));
         let result = prevalidate_spawn_agents_input(
@@ -476,7 +474,8 @@ mod tests {
                 json!({"agent_type": "read_files"}),
                 json!({"prompt": "no type"}),
             ],
-        );
+        )
+        .await;
         let SpawnPrevalidation::SomeInvalid { valid, message } = result else {
             panic!("expected partial validation");
         };
@@ -490,7 +489,8 @@ mod tests {
             &executor,
             &base,
             &[json!({"agent_type": "missing"})],
-        );
+        )
+        .await;
         assert!(matches!(none_valid, SpawnPrevalidation::AllInvalid(_)));
     }
 

@@ -50,7 +50,7 @@ fn agent_value(full_agent_id: &str, template: &AgentTemplate) -> Value {
     Value::Object(agent)
 }
 
-pub fn lookup_agent_info(
+pub async fn lookup_agent_info(
     registry: &AgentTemplateRegistry,
     input: &Value,
 ) -> Result<Vec<ToolOutputPart>, ToolError> {
@@ -60,8 +60,7 @@ pub fn lookup_agent_info(
         .ok_or_else(|| {
             ToolError::new("Invalid parameters for lookup_agent_info: agentId must be a string.")
         })?;
-    let template = registry
-        .get_agent_template(agent_id)
+    let template = registry.get_agent_template(agent_id).await
         .map_err(|error| ToolError::new(error.to_string()))?;
     let Some(template) = template else {
         return Ok(json_part(json!({
@@ -80,8 +79,8 @@ mod tests {
     use super::*;
     use crate::agent_template::LocalAgentTemplates;
 
-    #[test]
-    fn lookup_reports_found_agents_with_their_metadata() {
+    #[tokio::test]
+    async fn lookup_reports_found_agents_with_their_metadata() {
         let mut templates = LocalAgentTemplates::new();
         templates.insert(
             "codebuff/researcher@0.0.1",
@@ -102,6 +101,7 @@ mod tests {
             &registry,
             &json!({"agentId": "codebuff/researcher@0.0.1"}),
         )
+        .await
         .unwrap();
         let ToolOutputPart::Json(value) = &parts[0] else {
             panic!("expected json");
@@ -113,12 +113,12 @@ mod tests {
         assert!(value["agent"].get("spawnerPrompt").is_none());
         assert!(value["agent"].get("outputSchema").is_none());
 
-        let missing = lookup_agent_info(&registry, &json!({"agentId": "nope"})).unwrap();
+        let missing = lookup_agent_info(&registry, &json!({"agentId": "nope"})).await.unwrap();
         let ToolOutputPart::Json(value) = &missing[0] else {
             panic!("expected json");
         };
         assert_eq!(value["found"], false);
         assert_eq!(value["error"], "Agent 'nope' not found");
-        assert!(lookup_agent_info(&registry, &json!({})).is_err());
+        assert!(lookup_agent_info(&registry, &json!({})).await.is_err());
     }
 }

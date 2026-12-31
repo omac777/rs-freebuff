@@ -316,7 +316,7 @@ pub struct SpawnAgentsRequest<'a> {
 
 /// `spawn_agents`: start up to six agents, run them, and return one report per
 /// entry. Invalid entries become error reports; valid entries still run.
-pub fn handle_spawn_agents(request: SpawnAgentsRequest<'_>) -> Vec<ToolOutputPart> {
+pub async fn handle_spawn_agents(request: SpawnAgentsRequest<'_>) -> Vec<ToolOutputPart> {
     let agents = request
         .input
         .get("agents")
@@ -406,11 +406,9 @@ pub fn handle_spawn_agents(request: SpawnAgentsRequest<'_>) -> Vec<ToolOutputPar
             continue;
         }
 
-        let validated = validate_and_get_agent_template(
-            request.registry,
-            &agent_type_raw,
-            request.parent_template,
-        );
+        let validated = validate_and_get_agent_template(request.registry,
+        &agent_type_raw,
+        request.parent_template,).await;
         let (agent_template, agent_type) = match validated {
             Ok(value) => value,
             Err(error) => {
@@ -586,7 +584,7 @@ pub struct SpawnAgentInlineRequest<'a> {
 
 /// `spawn_agent_inline`: run one agent within the current message history and
 /// keep the messages it adds.
-pub fn handle_spawn_agent_inline(
+pub async fn handle_spawn_agent_inline(
     request: SpawnAgentInlineRequest<'_>,
 ) -> Result<Vec<ToolOutputPart>, ToolError> {
     let agent_type_raw = request
@@ -616,11 +614,9 @@ pub fn handle_spawn_agent_inline(
         return Ok(vec![ToolOutputPart::Json(json!({"message": refusal}))]);
     }
 
-    let (agent_template, agent_type) = validate_and_get_agent_template(
-        request.registry,
-        &agent_type_raw,
-        request.parent_template,
-    )?;
+    let (agent_template, agent_type) = validate_and_get_agent_template(request.registry,
+    &agent_type_raw,
+    request.parent_template,).await?;
     validate_agent_input(
         &agent_template,
         &agent_type,
@@ -747,8 +743,8 @@ mod tests {
             .with_local_templates(templates)
     }
 
-    #[test]
-    fn spawn_agents_runs_valid_agents_and_reports_invalid_ones() {
+    #[tokio::test]
+    async fn spawn_agents_runs_valid_agents_and_reports_invalid_ones() {
         let registry = registry();
         let mut parent = AgentState::new("parent");
         parent.run_id = Some("root".to_string());
@@ -777,7 +773,8 @@ mod tests {
             user_input_id: "input-1",
             parent_system_prompt: None,
             parent_tools: &[],
-        });
+        })
+        .await;
         let ToolOutputPart::Json(reports) = &output[0] else {
             panic!("expected json");
         };
@@ -801,8 +798,8 @@ mod tests {
         assert_eq!(events[1]["status"], "completed");
     }
 
-    #[test]
-    fn spawn_agents_refuses_batches_over_the_cap() {
+    #[tokio::test]
+    async fn spawn_agents_refuses_batches_over_the_cap() {
         let registry = registry();
         let mut parent = AgentState::new("parent");
         let parent_template = AgentTemplate::new(json!({"id": "base"}));
@@ -827,7 +824,8 @@ mod tests {
             user_input_id: "input-1",
             parent_system_prompt: None,
             parent_tools: &[],
-        });
+        })
+        .await;
         let ToolOutputPart::Json(reports) = &output[0] else {
             panic!("expected json");
         };
@@ -838,8 +836,8 @@ mod tests {
         assert!(runner.calls.is_empty());
     }
 
-    #[test]
-    fn inline_spawn_runs_and_keeps_child_history() {
+    #[tokio::test]
+    async fn inline_spawn_runs_and_keeps_child_history() {
         struct HistoryRunner;
         impl SubagentLoop for HistoryRunner {
             fn run(&mut self, request: SubagentRunRequest) -> Result<SubagentRunResult, String> {
@@ -880,6 +878,7 @@ mod tests {
             parent_system_prompt: "parent system",
             parent_tools: &tools,
         })
+        .await
         .unwrap();
         let ToolOutputPart::Json(value) = &output[0] else {
             panic!("expected json");

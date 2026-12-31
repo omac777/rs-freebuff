@@ -17,7 +17,6 @@ use crate::agent_id::{
     resolve_trusted_agent_publishers,
 };
 use crate::agent_template::{AgentTemplate, LocalAgentTemplates};
-use crate::download::block_on;
 
 pub const AGENT_TRUST_GATE_HEADER: &str = "x-codebuff-agent-trust-gate";
 pub const AGENT_TRUST_GATE_HEADER_VALUE: &str = "1";
@@ -172,7 +171,7 @@ impl AgentTemplateRegistry {
 
     /// Look up an agent template: local templates, then the database cache,
     /// then the remote registry.
-    pub fn get_agent_template(
+    pub async fn get_agent_template(
         &self,
         agent_id: &str,
     ) -> Result<Option<AgentTemplate>, UntrustedAgentPublisherError> {
@@ -200,11 +199,13 @@ impl AgentTemplateRegistry {
         let Some(parsed) = parsed else {
             let codebuff_parsed = parse_published_agent_id(&format!("{DEFAULT_ORG_PREFIX}{normalized}"));
             if let Some(codebuff_parsed) = codebuff_parsed {
-                let db_agent = self.fetch_agent_from_database(
-                    &codebuff_parsed.publisher_id,
-                    &codebuff_parsed.agent_id,
-                    codebuff_parsed.version.as_deref(),
-                )?;
+                let db_agent = self
+                    .fetch_agent_from_database(
+                        &codebuff_parsed.publisher_id,
+                        &codebuff_parsed.agent_id,
+                        codebuff_parsed.version.as_deref(),
+                    )
+                    .await?;
                 if let Some(db_agent) = db_agent {
                     self.cache_set(db_agent.id(), Some(db_agent.clone()));
                     return Ok(Some(db_agent));
@@ -213,11 +214,13 @@ impl AgentTemplateRegistry {
             return Ok(None);
         };
 
-        let db_agent = self.fetch_agent_from_database(
-            &parsed.publisher_id,
-            &parsed.agent_id,
-            parsed.version.as_deref(),
-        )?;
+        let db_agent = self
+            .fetch_agent_from_database(
+                &parsed.publisher_id,
+                &parsed.agent_id,
+                parsed.version.as_deref(),
+            )
+            .await?;
         if let Some(db_agent) = &db_agent
             && parsed.version.as_deref().is_some_and(|version| version != "latest")
         {
@@ -233,7 +236,7 @@ impl AgentTemplateRegistry {
     /// Fetch a template from the public agent registry. Malformed IDs and
     /// failed requests read as not found; an untrusted executable template
     /// returns the trust error.
-    pub fn fetch_agent_from_database(
+    pub async fn fetch_agent_from_database(
         &self,
         publisher_id: &str,
         agent_id: &str,
@@ -257,7 +260,7 @@ impl AgentTemplateRegistry {
             base_url.trim_end_matches('/')
         );
 
-        let json = match block_on(fetch_registry_json_async(&url, &api_key)) {
+        let json = match fetch_registry_json_async(&url, &api_key).await {
             Some(value) => Some(value),
             None => return Ok(None),
         };
@@ -349,28 +352,30 @@ mod tests {
         .with_local_templates(templates)
     }
 
-    #[test]
-    fn local_templates_resolve_by_exact_and_normalized_id() {
+    #[tokio::test]
+    async fn local_templates_resolve_by_exact_and_normalized_id() {
         let registry = test_registry(vec![(
             "file-picker",
             json!({"id": "file-picker", "displayName": "File Picker"}),
         )]);
-        let exact = registry.get_agent_template("file-picker").unwrap().unwrap();
+        let exact = registry.get_agent_template("file-picker").await.unwrap().unwrap();
         assert_eq!(exact.id(), "file-picker");
-        let normalized = registry.get_agent_template("file_picker").unwrap().unwrap();
+        let normalized = registry.get_agent_template("file_picker").await.unwrap().unwrap();
         assert_eq!(normalized.id(), "file-picker");
-        assert!(registry.get_agent_template("missing").unwrap().is_none());
+        assert!(registry.get_agent_template("missing").await.unwrap().is_none());
     }
 
-    #[test]
-    fn registry_rejects_malformed_or_missing_templates() {
+    #[tokio::test]
+    async fn registry_rejects_malformed_or_missing_templates() {
         let registry = test_registry(vec![]);
         let malformed = registry
             .fetch_agent_from_database("../evil", "x", Some("latest"))
+            .await
             .unwrap();
         assert!(malformed.is_none());
         let bad_version = registry
             .fetch_agent_from_database("codebuff", "x", Some("1.0"))
+            .await
             .unwrap();
         assert!(bad_version.is_none());
         let shape_ok = AgentTemplateRegistry::valid_template_shape(&json!({
