@@ -1,9 +1,13 @@
 //! Project file context, ported from `common/src/util/file.ts`
 //! (`ProjectFileContext`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use regex::Regex;
 use serde_json::Value;
+use tokio::process::Command;
 
 use crate::code_map::{self, FileTokenData, SourceReader};
 use crate::project_file_tree::{
@@ -216,13 +220,510 @@ pub async fn build_project_file_context(
 ) -> ProjectFileContext {
     let index = build_discovered_project_index(project_root, skip_symbol_index).await;
     let root = project_root.to_string_lossy().into_owned();
+    let file_paths = get_all_file_paths(&index.file_tree, "");
+    let knowledge_files = load_knowledge_files_from_paths(project_root, &file_paths);
+    let home_dir = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let user_knowledge_files = home_dir
+        .as_deref()
+        .map(load_user_knowledge_files)
+        .unwrap_or_default();
+    let test_file_count = file_paths
+        .iter()
+        .filter(|path| is_test_file_path(path))
+        .count();
+    let file_count_is_lower_bound =
+        file_paths.len() >= crate::tools::ignore::DEFAULT_MAX_FILES;
+    let git_changes = get_git_changes(
+        project_root,
+        file_paths.len(),
+        file_count_is_lower_bound,
+        test_file_count,
+    )
+    .await;
     let mut context = ProjectFileContext {
         project_root: root.clone(),
         cwd: root,
+        knowledge_files,
+        user_knowledge_files,
+        git_changes,
+        system_info: get_system_info(),
         ..ProjectFileContext::default()
     };
     context.apply_project_index(index);
     context
+}
+
+
+pub const KNOWLEDGE_FILE_NAMES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
+const KNOWLEDGE_FILE_NAMES_LOWERCASE: [&str; 2] = ["agents.md", "claude.md"];
+const MAX_CHANGED_FILES: usize = 25;
+const MAX_GIT_PATH_OUTPUT_CHARS: usize = 500_000;
+const MAX_SUBPROCESS_OUTPUT_CHARS: usize = 10_000_000;
+const SUBPROCESS_TRUNCATION_MARKER: &str = "\n[output truncated]";
+
+fn file_name_of(path: &str) -> &str {
+    path.rsplit('/').next_back().unwrap_or(path)
+}
+
+/// Match `isKnowledgeFile`: AGENTS.md, CLAUDE.md, and `*.knowledge.md`.
+pub fn is_knowledge_file(file_path: &str) -> bool {
+    let file_name = file_name_of(file_path).to_lowercase();
+    KNOWLEDGE_FILE_NAMES_LOWERCASE.contains(&file_name.as_str())
+        || file_name.ends_with(".knowledge.md")
+}
+
+fn select_highest_priority_knowledge_file(candidates: &[String]) -> Option<String> {
+    for priority_name in KNOWLEDGE_FILE_NAMES_LOWERCASE {
+        if let Some(found) = candidates
+            .iter()
+            .find(|file| file.to_lowercase().ends_with(priority_name))
+        {
+            return Some(found.clone());
+        }
+    }
+    None
+}
+
+/// Select one knowledge file per directory: AGENTS.md first, then CLAUDE.md.
+pub fn select_knowledge_file_paths(all_file_paths: &[String]) -> Vec<String> {
+    let mut by_directory: Vec<(String, Vec<String>)> = Vec::new();
+    for file_path in all_file_paths {
+        if !is_knowledge_file(file_path) {
+            continue;
+        }
+        let directory = match file_path.rsplit_once('/') {
+            Some((directory, _)) => directory.to_string(),
+            None => ".".to_string(),
+        };
+        if let Some((_, files)) = by_directory.iter_mut().find(|(dir, _)| *dir == directory) {
+            files.push(file_path.clone());
+        } else {
+            by_directory.push((directory, vec![file_path.clone()]));
+        }
+    }
+    let mut selected = Vec::new();
+    for (_, files) in by_directory {
+        if let Some(file) = select_highest_priority_knowledge_file(&files) {
+            selected.push(file);
+        }
+    }
+    selected
+}
+
+/// Read the selected knowledge files under `cwd`.
+pub fn load_knowledge_files_from_paths(
+    cwd: &Path,
+    file_paths: &[String],
+) -> BTreeMap<String, String> {
+    let mut knowledge_files = BTreeMap::new();
+    for file_path in select_knowledge_file_paths(file_paths) {
+        if let Ok(content) = std::fs::read_to_string(cwd.join(&file_path)) {
+            knowledge_files.insert(file_path, content);
+        }
+    }
+    knowledge_files
+}
+
+/// Load the highest-priority hidden knowledge file from the home directory.
+pub fn load_user_knowledge_files(home_dir: &Path) -> BTreeMap<String, String> {
+    let mut user_knowledge_files = BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir(home_dir) else {
+        return user_knowledge_files;
+    };
+    let mut candidates: BTreeMap<String, String> = BTreeMap::new();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Some(name_without_dot) = name.strip_prefix('.') else {
+            continue;
+        };
+        let lower_name = name_without_dot.to_lowercase();
+        if KNOWLEDGE_FILE_NAMES_LOWERCASE.contains(&lower_name.as_str()) {
+            candidates.insert(lower_name, name);
+        }
+    }
+    for priority_name in KNOWLEDGE_FILE_NAMES_LOWERCASE {
+        if let Some(actual_name) = candidates.get(priority_name)
+            && let Ok(content) = std::fs::read_to_string(home_dir.join(actual_name))
+        {
+            user_knowledge_files.insert(format!("~/{actual_name}"), content);
+            break;
+        }
+    }
+    user_knowledge_files
+}
+
+/// Match `isTestFilePath` for repository test-count metadata.
+pub fn is_test_file_path(file_path: &str) -> bool {
+    const TEST_DIRECTORIES: [&str; 6] = ["__tests__", "__specs__", "test", "tests", "spec", "specs"];
+    let normalized = file_path.replace('\\', "/");
+    let mut segments: Vec<&str> = normalized.split('/').collect();
+    let Some(file_name) = segments.pop() else {
+        return false;
+    };
+    if segments.iter().any(|segment| {
+        TEST_DIRECTORIES.contains(&segment.to_lowercase().as_str())
+    }) {
+        return true;
+    }
+    let lower = file_name.to_lowercase();
+    let test_dot = Regex::new(r"\.(?:test|tests|spec|specs|cy)\.").expect("valid regex");
+    let test_prefix = Regex::new(r"^(?:test|spec)_[^.]+\.[^.]+$").expect("valid regex");
+    let test_suffix = Regex::new(r"_(?:test|tests|spec|specs)\.[^.]+$").expect("valid regex");
+    let test_only = Regex::new(r"^(?:test|tests|spec|specs)\.[^.]+$").expect("valid regex");
+    let camel = Regex::new(r"(?:Test|Tests|TestCase|Spec)\.[^.]+$").expect("valid regex");
+    test_dot.is_match(&lower)
+        || test_prefix.is_match(&lower)
+        || test_suffix.is_match(&lower)
+        || test_only.is_match(&lower)
+        || camel.is_match(file_name)
+}
+
+/// Chrome executable search from the reference system-info helper.
+pub fn find_chrome_executable() -> Option<PathBuf> {
+    let paths: &[&str] = if cfg!(target_os = "macos") {
+        &[
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta",
+            "/Applications/Google Chrome Dev.app/Contents/MacOS/Google Chrome Dev",
+            "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        ]
+    } else if cfg!(target_os = "linux") {
+        &[
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/usr/bin/google-chrome-beta",
+            "/usr/bin/google-chrome-unstable",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/snap/bin/chromium",
+        ]
+    } else {
+        &[]
+    };
+    paths
+        .iter()
+        .map(PathBuf::from)
+        .find(|path| path.exists())
+}
+
+/// Current machine details for the system prompt.
+pub fn get_system_info() -> SystemInfo {
+    let homedir = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_default();
+    let cpus = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1);
+    SystemInfo {
+        platform: std::env::consts::OS.to_string(),
+        shell: "bash".to_string(),
+        node_version: String::new(),
+        arch: std::env::consts::ARCH.to_string(),
+        homedir,
+        cpus,
+        chrome_available: find_chrome_executable().is_some(),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct GitOutput {
+    stdout: String,
+    truncated: bool,
+}
+
+fn truncate_subprocess_output(text: String, max_chars: usize) -> GitOutput {
+    if text.chars().count() <= max_chars {
+        return GitOutput {
+            stdout: text,
+            truncated: false,
+        };
+    }
+    let prefix: String = text.chars().take(max_chars).collect();
+    GitOutput {
+        stdout: format!("{prefix}{SUBPROCESS_TRUNCATION_MARKER}"),
+        truncated: true,
+    }
+}
+
+fn complete_git_output(output: &GitOutput) -> String {
+    if !output.truncated {
+        return output.stdout.clone();
+    }
+    let prefix = output
+        .stdout
+        .strip_suffix(SUBPROCESS_TRUNCATION_MARKER)
+        .unwrap_or(&output.stdout);
+    match prefix.rfind('\n') {
+        Some(index) => prefix[..index].to_string(),
+        None => String::new(),
+    }
+}
+
+async fn run_git_output(
+    cwd: &Path,
+    args: &[&str],
+    max_chars: usize,
+) -> Option<GitOutput> {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    Some(truncate_subprocess_output(stdout, max_chars))
+}
+
+async fn run_gh_visibility(cwd: &Path) -> Option<String> {
+    let future = Command::new("gh")
+        .args(["repo", "view", "--json", "visibility", "--jq", ".visibility"])
+        .current_dir(cwd)
+        .output();
+    let output = tokio::time::timeout(Duration::from_millis(1_000), future)
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct HistoryStats {
+    human_contributor_count: usize,
+    bot_contributor_count: usize,
+    merged_pull_request_count: usize,
+    commit_date_percentiles: Option<BTreeMap<String, String>>,
+}
+
+fn parse_history_stats(output: &str) -> HistoryStats {
+    let bot_pattern = Regex::new(
+        r"(?i)(?:\[bot\]|(?:^|[\s._+/@-])(?:bot|dependabot|renovate|github-actions|codecov|coveralls|greenkeeper|mergify|semantic-release|release-please)(?:$|[\s._+/@-]))",
+    )
+    .expect("valid bot regex");
+    let noreply_pattern = Regex::new(
+        r"(?i)^(?:(\d+)\+)?([^@]+)@users\.noreply\.github\.com$",
+    )
+    .expect("valid noreply regex");
+    let merge_pr = Regex::new(r"(?i)^Merge pull request #(\d+)\b").expect("valid regex");
+    let squash_pr = Regex::new(r"(?i)\(#(\d+)\)\s*$").expect("valid regex");
+    let pull_request = Regex::new(r"(?i)\(pull request #(\d+)\)\s*$").expect("valid regex");
+
+    let mut contributors: BTreeMap<String, bool> = BTreeMap::new();
+    let mut merged_pull_requests: BTreeSet<String> = BTreeSet::new();
+    let mut commit_dates: Vec<String> = Vec::new();
+    for line in output.split('\n') {
+        let mut parts = line.splitn(4, '\t');
+        let raw_name = parts.next().unwrap_or("");
+        let raw_email = parts.next().unwrap_or("");
+        let raw_date = parts.next().unwrap_or("");
+        let raw_subject = parts.next().unwrap_or("");
+        let name = raw_name.trim();
+        let email = raw_email.trim().to_lowercase();
+        let date = raw_date.trim();
+        let subject = raw_subject.trim();
+        if name.is_empty() && email.is_empty() {
+            continue;
+        }
+        if date.len() == 10
+            && date.as_bytes()[4] == b'-'
+            && date.as_bytes()[7] == b'-'
+            && date.chars().enumerate().all(|(index, ch)| {
+                matches!(index, 4 | 7) || ch.is_ascii_digit()
+            })
+        {
+            commit_dates.push(date.to_string());
+        }
+        let github_email = if let Some(captures) = noreply_pattern.captures(&email) {
+            let user = captures.get(2).map(|m| m.as_str()).unwrap_or("");
+            format!("{user}@users.noreply.github.com")
+        } else {
+            email.clone()
+        };
+        let key = if !github_email.is_empty() {
+            github_email
+        } else {
+            name.to_lowercase()
+        };
+        let is_bot = bot_pattern.is_match(&format!("{name} {email}"));
+        let entry = contributors.entry(key).or_insert(false);
+        *entry = *entry || is_bot;
+        for pattern in [&merge_pr, &squash_pr, &pull_request] {
+            if let Some(captures) = pattern.captures(subject)
+                && let Some(id) = captures.get(1)
+            {
+                merged_pull_requests.insert(id.as_str().to_string());
+                break;
+            }
+        }
+    }
+    let bot_contributor_count = contributors.values().filter(|is_bot| **is_bot).count();
+    commit_dates.sort();
+    let percentile = |value: f64| -> Option<String> {
+        if commit_dates.is_empty() {
+            return None;
+        }
+        let index = if value == 0.0 {
+            0
+        } else {
+            (value * commit_dates.len() as f64).ceil() as usize - 1
+        };
+        commit_dates.get(index.min(commit_dates.len() - 1)).cloned()
+    };
+    let p0 = percentile(0.0);
+    let p25 = percentile(0.25);
+    let p50 = percentile(0.5);
+    let p75 = percentile(0.75);
+    let p100 = percentile(1.0);
+    let commit_date_percentiles = match (p0, p25, p50, p75, p100) {
+        (Some(p0), Some(p25), Some(p50), Some(p75), Some(p100)) => Some(BTreeMap::from([
+            ("p0".to_string(), p0),
+            ("p25".to_string(), p25),
+            ("p50".to_string(), p50),
+            ("p75".to_string(), p75),
+            ("p100".to_string(), p100),
+        ])),
+        _ => None,
+    };
+    HistoryStats {
+        human_contributor_count: contributors.len().saturating_sub(bot_contributor_count),
+        bot_contributor_count,
+        merged_pull_request_count: merged_pull_requests.len(),
+        commit_date_percentiles,
+    }
+}
+
+/// Collect the compact repository summary for the system prompt.
+pub async fn get_git_changes(
+    cwd: &Path,
+    file_count: usize,
+    file_count_is_lower_bound: bool,
+    test_file_count: usize,
+) -> GitChanges {
+    let branch = run_git_output(cwd, &["rev-parse", "--abbrev-ref", "HEAD"], MAX_SUBPROCESS_OUTPUT_CHARS);
+    let unstaged = run_git_output(
+        cwd,
+        &["diff", "--name-only", "--"],
+        MAX_GIT_PATH_OUTPUT_CHARS,
+    );
+    let staged = run_git_output(
+        cwd,
+        &["diff", "--cached", "--name-only", "--"],
+        MAX_GIT_PATH_OUTPUT_CHARS,
+    );
+    let untracked = run_git_output(
+        cwd,
+        &["ls-files", "--others", "--exclude-standard"],
+        MAX_GIT_PATH_OUTPUT_CHARS,
+    );
+    let commit_count = run_git_output(
+        cwd,
+        &["rev-list", "--count", "HEAD"],
+        MAX_SUBPROCESS_OUTPUT_CHARS,
+    );
+    let history = run_git_output(
+        cwd,
+        &[
+            "log",
+            "--use-mailmap",
+            "--format=%aN%x09%aE%x09%cs%x09%s",
+            "HEAD",
+        ],
+        MAX_SUBPROCESS_OUTPUT_CHARS,
+    );
+    let shallow = run_git_output(
+        cwd,
+        &["rev-parse", "--is-shallow-repository"],
+        MAX_SUBPROCESS_OUTPUT_CHARS,
+    );
+    let visibility = run_gh_visibility(cwd);
+    let (branch, unstaged, staged, untracked, commit_count, history, shallow, visibility) = tokio::join!(
+        branch,
+        unstaged,
+        staged,
+        untracked,
+        commit_count,
+        history,
+        shallow,
+        visibility
+    );
+    let path_results = [&unstaged, &staged, &untracked];
+    let mut changed: BTreeSet<String> = BTreeSet::new();
+    for output in path_results.into_iter().flatten() {
+        for line in complete_git_output(output).split('\n') {
+            let line = line.trim();
+            if !line.is_empty() {
+                changed.insert(line.to_string());
+            }
+        }
+    }
+    let changed_files: Vec<String> = changed.into_iter().collect();
+    let changed_file_count = changed_files.len();
+    let changed_file_scan_truncated = path_results
+        .iter()
+        .any(|result| result.as_ref().is_some_and(|output| output.truncated));
+    let git_available = path_results.iter().any(|result| result.is_some());
+    let visibility_value = visibility.unwrap_or_default().to_lowercase();
+    let repository_visibility = if matches!(visibility_value.as_str(), "public" | "private" | "internal") {
+        visibility_value
+    } else {
+        "unknown".to_string()
+    };
+    let history_stats = history
+        .as_ref()
+        .map(|output| parse_history_stats(&complete_git_output(output)));
+    GitChanges {
+        git_available: Some(git_available),
+        branch: branch
+            .as_ref()
+            .map(|output| output.stdout.trim().to_string())
+            .filter(|value| !value.is_empty()),
+        changed_files: Some(changed_files.into_iter().take(MAX_CHANGED_FILES).collect()),
+        changed_file_count: Some(changed_file_count),
+        changed_file_scan_truncated: Some(changed_file_scan_truncated),
+        repository_visibility: Some(repository_visibility),
+        commit_count: commit_count.and_then(|output| output.stdout.trim().parse::<usize>().ok()),
+        history_is_shallow: shallow.map(|output| output.stdout.trim() == "true"),
+        commit_date_percentiles: if history.as_ref().is_some_and(|output| output.truncated) {
+            BTreeMap::new()
+        } else {
+            history_stats
+                .as_ref()
+                .and_then(|stats| stats.commit_date_percentiles.clone())
+                .unwrap_or_default()
+        },
+        merged_pull_request_count: history_stats
+            .as_ref()
+            .map(|stats| stats.merged_pull_request_count),
+        human_contributor_count: history_stats
+            .as_ref()
+            .map(|stats| stats.human_contributor_count),
+        bot_contributor_count: history_stats
+            .as_ref()
+            .map(|stats| stats.bot_contributor_count),
+        history_scan_truncated: history.as_ref().map(|output| output.truncated),
+        contributor_count: history_stats.as_ref().map(|stats| {
+            stats.human_contributor_count + stats.bot_contributor_count
+        }),
+        file_count: Some(file_count),
+        file_count_is_lower_bound: Some(file_count_is_lower_bound),
+        test_file_count: Some(test_file_count),
+        status: None,
+        diff: None,
+        diff_cached: None,
+        last_commit_messages: None,
+    }
 }
 
 #[cfg(test)]
@@ -279,5 +780,46 @@ mod tests {
         assert!(index.file_token_scores.is_empty());
         assert!(index.token_callers.is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn knowledge_file_priority_picks_agents_over_claude_per_directory() {
+        let paths = vec![
+            "AGENTS.md".to_string(),
+            "CLAUDE.md".to_string(),
+            "docs/CLAUDE.md".to_string(),
+            "docs/AGENTS.md".to_string(),
+            "src/auth.knowledge.md".to_string(),
+            "README.md".to_string(),
+        ];
+        assert_eq!(
+            select_knowledge_file_paths(&paths),
+            vec!["AGENTS.md".to_string(), "docs/AGENTS.md".to_string()]
+        );
+        assert!(is_knowledge_file("src/auth.knowledge.md"));
+        assert!(!is_knowledge_file("src/readme.md"));
+    }
+
+    #[test]
+    fn test_file_paths_match_common_conventions() {
+        assert!(is_test_file_path("src/a.test.ts"));
+        assert!(is_test_file_path("tests/core.ts"));
+        assert!(is_test_file_path("pkg/HandlerTest.java"));
+        assert!(!is_test_file_path("src/main.rs"));
+    }
+
+    #[test]
+    fn history_stats_count_contributors_and_merge_subjects() {
+        let output = "Alice\talice@example.com\t2024-01-01\tInitial\n\
+Alice\talice@example.com\t2024-02-01\tMerge pull request #42 from x\n\
+dependabot[bot]\t49699333+dependabot[bot]@users.noreply.github.com\t2024-03-01\tBump\n\
+Bob\tbob@example.com\t2024-04-01\tFix (#43)";
+        let stats = parse_history_stats(output);
+        assert_eq!(stats.human_contributor_count, 2);
+        assert_eq!(stats.bot_contributor_count, 1);
+        assert_eq!(stats.merged_pull_request_count, 2);
+        let dates = stats.commit_date_percentiles.expect("percentiles");
+        assert_eq!(dates["p0"], "2024-01-01");
+        assert_eq!(dates["p100"], "2024-04-01");
     }
 }

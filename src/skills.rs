@@ -248,6 +248,103 @@ pub fn format_available_skills_xml(skills: &SkillsMap) -> String {
     format!("<available_skills>\n{entries_xml}\n</available_skills>")
 }
 
+/// Resolve the skill directories in precedence order (later overrides earlier).
+pub fn resolve_skills_dirs(
+    cwd: &Path,
+    skills_path: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    if let Some(skills_path) = skills_path {
+        return vec![skills_path.to_path_buf()];
+    }
+    let mut dirs = Vec::new();
+    if let Some(home_dir) = home_dir {
+        dirs.push(home_dir.join(".claude").join(SKILLS_DIR_NAME));
+        dirs.push(home_dir.join(".agents").join(SKILLS_DIR_NAME));
+    }
+    dirs.push(cwd.join(".claude").join(SKILLS_DIR_NAME));
+    dirs.push(cwd.join(".agents").join(SKILLS_DIR_NAME));
+    dirs
+}
+
+/// Discover `<skills_dir>/<skill-name>/SKILL.md` entries.
+pub fn discover_skills_from_directory(skills_dir: &Path) -> SkillsMap {
+    let mut skills = SkillsMap::new();
+    let Ok(entries) = fs::read_dir(skills_dir) else {
+        return skills;
+    };
+    for entry in entries.flatten() {
+        let skill_dir = entry.path();
+        if !skill_dir.is_dir() {
+            continue;
+        }
+        let Some(directory_name) = skill_dir.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !is_valid_skill_name(directory_name) {
+            continue;
+        }
+        let skill_file = skill_dir.join(SKILL_FILE_NAME);
+        if !skill_file.is_file() {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&skill_file) else {
+            continue;
+        };
+        let file_path = skill_file.to_string_lossy().to_string();
+        if let Some(skill) = parse_skill_file_content(&content, directory_name, &file_path) {
+            skills.insert(skill.name.clone(), skill);
+        }
+    }
+    skills
+}
+
+/// Load project and optional home skills. Later directories win.
+pub fn load_skills(
+    cwd: &Path,
+    skills_path: Option<&Path>,
+    include_home_skills: bool,
+) -> SkillsMap {
+    let home = if include_home_skills {
+        home_dir()
+    } else {
+        None
+    };
+    let dirs = resolve_skills_dirs(cwd, skills_path, home.as_deref());
+    let mut skills = SkillsMap::new();
+    for dir in dirs {
+        for (name, skill) in discover_skills_from_directory(&dir) {
+            skills.insert(name, skill);
+        }
+    }
+    skills
+}
+
+/// Serialize a skill to the JSON shape held by `ProjectFileContext.skills`.
+pub fn skill_to_context_value(skill: &SkillDefinition) -> Value {
+    let mut map = Map::new();
+    map.insert("name".to_string(), Value::String(skill.name.clone()));
+    map.insert(
+        "description".to_string(),
+        Value::String(skill.description.clone()),
+    );
+    if let Some(license) = &skill.license {
+        map.insert("license".to_string(), Value::String(license.clone()));
+    }
+    if let Some(disable) = skill.disable_model_invocation {
+        map.insert("disableModelInvocation".to_string(), Value::Bool(disable));
+    }
+    if let Some(metadata) = &skill.metadata {
+        map.insert("metadata".to_string(), Value::Object(metadata.clone()));
+    }
+    map.insert("content".to_string(), Value::String(skill.content.clone()));
+    map.insert(
+        "filePath".to_string(),
+        Value::String(skill.file_path.clone()),
+    );
+    Value::Object(map)
+}
+
 /// Dynamically load a single skill from disk.
 pub fn load_skill_from_disk(
     project_root: &Path,
@@ -429,5 +526,35 @@ mod tests {
             read_skill_document("---\nname: my-skill\ndescription: x\n---\nHello", "x").unwrap();
         assert_eq!(skill.name, "my-skill");
         assert_eq!(body, "Hello");
+    }
+
+    #[test]
+    fn load_skills_reads_project_directories_with_precedence() {
+        let root = std::env::temp_dir().join(format!(
+            "freebuff-skills-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let agents_dir = root.join(".agents").join("skills").join("demo");
+        let claude_dir = root.join(".claude").join("skills").join("demo");
+        fs::create_dir_all(&agents_dir).unwrap();
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::write(
+            agents_dir.join("SKILL.md"),
+            "---\nname: demo\ndescription: Agents version\n---\nAgents body\n",
+        )
+        .unwrap();
+        fs::write(
+            claude_dir.join("SKILL.md"),
+            "---\nname: demo\ndescription: Claude version\n---\nClaude body\n",
+        )
+        .unwrap();
+        let skills = load_skills(&root, None, false);
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills["demo"].description, "Agents version");
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -15,13 +15,15 @@ use crate::agent_stream::AgentStreamConfig;
 use crate::async_http::{AsyncHttpClient, AsyncHttpConfig};
 use crate::client_tools::TerminalClientToolHandler;
 use crate::file_context::{ProjectFileContext, build_project_file_context};
+use crate::find_files::FindFilesMetadata;
+use crate::find_files_runtime::{LocalRequestFilesClient, ReqwestFindFilesLlm};
 use crate::free_agents::skip_symbol_index_for_agent;
 use crate::main_prompt::{
     CallMainPromptRequest, MainPromptSessionState, call_main_prompt,
 };
 use crate::main_prompt_runner::LoopMainPromptRunner;
 use crate::reqwest_model::ReqwestStepModel;
-use crate::skills::SkillsMap;
+use crate::skills::{SkillsMap, load_skills, skill_to_context_value};
 use crate::tools::ToolExecutor;
 use crate::tools::web::WebToolContext;
 use crate::tools::web_api::WebApiEnv;
@@ -106,6 +108,7 @@ pub struct AgentSession {
     config: AgentSessionConfig,
     agent_type: String,
     session_state: MainPromptSessionState,
+    skills: SkillsMap,
 }
 
 impl AgentSession {
@@ -132,6 +135,12 @@ impl AgentSession {
 
         let skip_symbol_index = skip_symbol_index_for_agent(&agent_type);
         let mut file_context = build_project_file_context(&config.cwd, skip_symbol_index).await;
+        let skills = load_skills(&config.cwd, None, true);
+        file_context.include_home_skills = true;
+        file_context.skills = skills
+            .iter()
+            .map(|(name, skill)| (name.clone(), skill_to_context_value(skill)))
+            .collect();
         file_context
             .agent_templates
             .insert(format!("{agent_type}.json"), raw);
@@ -147,6 +156,7 @@ impl AgentSession {
                 file_context,
                 main_agent_state: state,
             },
+            skills,
         })
     }
 
@@ -179,6 +189,7 @@ impl AgentSession {
             connect_timeout: Some(Duration::from_secs(30)),
         })
         .map_err(|error| AgentSessionError(error.to_string()))?;
+        let find_files_http = http.clone();
         let model = ReqwestStepModel::new(http, config.base_url.clone());
 
         let file_context = self.session_state.file_context.clone();
@@ -210,7 +221,7 @@ impl AgentSession {
         let web = WebToolContext {
             web_api,
             agent_id: self.agent_type.clone(),
-            agent_step_id,
+            agent_step_id: agent_step_id.clone(),
             client_session_id: config.client_session_id.clone(),
             fingerprint_id: config.fingerprint_id.clone(),
             user_input_id: Uuid::new_v4().to_string(),
@@ -219,8 +230,36 @@ impl AgentSession {
             run_metadata: BTreeMap::new(),
             project_root: config.cwd.clone(),
             include_home_skills: true,
-            skills: SkillsMap::new(),
+            skills: self.skills.clone(),
         };
+        let find_metadata = FindFilesMetadata {
+            agent_step_id,
+            client_session_id: config.client_session_id.clone(),
+            fingerprint_id: config.fingerprint_id.clone(),
+            user_input_id: web.user_input_id.clone(),
+            user_id: config.user_id.clone(),
+            repo_id: None,
+        };
+        let llm = ReqwestFindFilesLlm::new(
+            find_files_http,
+            config.base_url.clone(),
+            config.api_key.clone(),
+            config.client_session_id.clone(),
+            config.fingerprint_id.clone(),
+            config.cost_mode.clone(),
+            config.user_id.clone(),
+        );
+        let files_client = LocalRequestFilesClient::new(
+            config.cwd.clone(),
+            true,
+            Some(file_context.token_callers.clone()),
+        );
+        let executor = executor.with_find_files_runtime(
+            file_context.clone(),
+            find_metadata,
+            Box::new(llm),
+            Box::new(files_client),
+        );
 
         let prompt_id = Uuid::new_v4().to_string();
         let session_state = std::mem::take(&mut self.session_state);
