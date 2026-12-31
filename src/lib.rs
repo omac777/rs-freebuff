@@ -14,6 +14,7 @@ pub mod agent_stream;
 pub mod async_http;
 pub mod archive;
 pub mod args;
+pub mod bundled_agents;
 pub mod cache_debug;
 pub mod free_agents;
 pub mod mcp;

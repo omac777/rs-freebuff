@@ -31,7 +31,7 @@ use crate::tools::web::WebToolContext;
 use crate::tools::web_api::WebApiEnv;
 
 pub const DEFAULT_AGENT_BASE_URL: &str = "https://codebuff.com";
-pub const DEFAULT_MAIN_AGENT_ID: &str = "base";
+pub const DEFAULT_MAIN_AGENT_ID: &str = "base3-free-deepseek-flash";
 
 /// Everything one session needs from the CLI host.
 #[derive(Debug, Clone)]
@@ -122,13 +122,16 @@ impl AgentSession {
         let agent_type = config
             .agent_id
             .clone()
-            .unwrap_or_else(|| DEFAULT_MAIN_AGENT_ID.to_string());
+            .unwrap_or_else(crate::bundled_agents::default_agent_id);
+        let local_templates =
+            crate::bundled_agents::local_agent_templates_with_mcp(&config.cwd).await;
         let registry = AgentTemplateRegistry::new(
             Box::new(|key| std::env::var(key).ok()),
             Some(config.api_key.clone()),
             Some(config.base_url.clone()),
             None,
-        );
+        )
+        .with_local_templates(local_templates);
         let template = registry
             .get_agent_template(&agent_type)
             .await
@@ -225,12 +228,15 @@ impl AgentSession {
             .with_extra_metadata(session_metadata);
 
         let file_context = self.session_state.file_context.clone();
+        let local_templates =
+            crate::bundled_agents::local_agent_templates_with_mcp(&config.cwd).await;
         let registry = AgentTemplateRegistry::new(
             Box::new(|key| std::env::var(key).ok()),
             Some(config.api_key.clone()),
             Some(config.base_url.clone()),
             None,
-        );
+        )
+        .with_local_templates(local_templates);
         let run_id = self
             .session_state
             .main_agent_state
