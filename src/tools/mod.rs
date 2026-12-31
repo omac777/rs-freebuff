@@ -13,6 +13,7 @@ pub mod propose;
 pub mod read_url;
 pub mod session;
 pub mod spawn_agent_utils;
+pub mod spawn_agents;
 pub mod subtree;
 pub mod terminal;
 pub mod schema;
