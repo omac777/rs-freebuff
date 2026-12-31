@@ -489,6 +489,7 @@ pub struct CatalogModelDirectory {
     rows: Vec<FreebuffCatalogRow>,
     recommended_key: String,
     fallback_key: String,
+    now: f64,
 }
 
 impl CatalogModelDirectory {
@@ -515,7 +516,12 @@ impl CatalogModelDirectory {
             rows,
             recommended_key,
             fallback_key,
+            now,
         }
+    }
+
+    pub fn now(&self) -> f64 {
+        self.now
     }
 
     pub fn rows(&self) -> &[FreebuffCatalogRow] {
