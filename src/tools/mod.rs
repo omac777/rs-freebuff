@@ -136,6 +136,7 @@ pub struct ToolExecutor {
     spawn_runtime: Option<Mutex<SpawnRuntime>>,
     find_files_runtime: Option<Mutex<crate::find_files::FindFilesRuntime>>,
     client_tool_runtime: Option<Mutex<crate::client_tools::ClientToolRuntime>>,
+    mcp_runtime: Option<crate::mcp_client::McpRuntime>,
     proposed: Mutex<propose::ProposedContentStore>,
 }
 
@@ -151,6 +152,7 @@ impl ToolExecutor {
             spawn_runtime: None,
             find_files_runtime: None,
             client_tool_runtime: None,
+            mcp_runtime: None,
             proposed: Mutex::new(propose::ProposedContentStore::default()),
         }
     }
@@ -196,6 +198,12 @@ impl ToolExecutor {
             llm,
             client,
         }));
+        self
+    }
+
+    /// Wire in loaded MCP tool definitions and call bindings.
+    pub fn with_mcp_runtime(mut self, mcp_runtime: crate::mcp_client::McpRuntime) -> Self {
+        self.mcp_runtime = Some(mcp_runtime);
         self
     }
 
@@ -318,6 +326,14 @@ impl ToolExecutor {
         match self.execute_local(name, &input) {
             Ok(parts) => parts,
             Err(error) if error.message.starts_with("Unknown tool:") => {
+                if let Some(result) = self.execute_mcp_tool(name, &input).await {
+                    return match result {
+                        Ok(parts) => parts,
+                        Err(error) => {
+                            vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))]
+                        }
+                    };
+                }
                 match session::execute_session_tool(
                     state,
                     name,
@@ -381,6 +397,14 @@ impl ToolExecutor {
         match self.execute_local(name, &input) {
             Ok(parts) => parts,
             Err(error) if error.message.starts_with("Unknown tool:") => {
+                if let Some(result) = self.execute_mcp_tool(name, &input).await {
+                    return match result {
+                        Ok(parts) => parts,
+                        Err(error) => {
+                            vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))]
+                        }
+                    };
+                }
                 if let Some(result) = session::execute_session_tool(
                     state,
                     name,
@@ -416,6 +440,22 @@ impl ToolExecutor {
             Err(error) => vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))],
         }
     }
+    /// Dispatch a loaded MCP tool by its exposed name.
+    async fn execute_mcp_tool(
+        &self,
+        name: &str,
+        input: &Value,
+    ) -> Option<Result<Vec<ToolOutputPart>, ToolError>> {
+        let runtime = self.mcp_runtime.as_ref()?;
+        let binding = runtime.bindings.get(name)?;
+        Some(
+            match crate::mcp_client::call_mcp_tool(&binding.config, &binding.tool, input).await {
+                Ok(parts) => Ok(parts),
+                Err(error) => Err(ToolError::new(error)),
+            },
+        )
+    }
+
     /// Dispatch client-backed tools (`browser_logs` and `ask_user`) when a
     /// client handler is configured.
     #[allow(clippy::await_holding_lock)]

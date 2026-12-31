@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::agent_registry::AgentTemplateRegistry;
@@ -23,6 +23,7 @@ use crate::main_prompt::{
     CallMainPromptRequest, MainPromptSessionState, call_main_prompt,
 };
 use crate::main_prompt_runner::LoopMainPromptRunner;
+use crate::mcp_client::load_mcp_runtime;
 use crate::reqwest_model::ReqwestStepModel;
 use crate::skills::{SkillsMap, load_skills, skill_to_context_value};
 use crate::tools::ToolExecutor;
@@ -112,6 +113,8 @@ pub struct AgentSession {
     skills: SkillsMap,
     trace_session_id: String,
     git_identity: Option<GitIdentity>,
+    mcp_servers: Value,
+    tool_names: Vec<String>,
 }
 
 impl AgentSession {
@@ -147,10 +150,11 @@ impl AgentSession {
             .iter()
             .map(|(name, skill)| (name.clone(), skill_to_context_value(skill)))
             .collect();
+        let mcp_servers = raw.get("mcpServers").cloned().unwrap_or_else(|| json!({}));
         file_context
             .agent_templates
             .insert(format!("{agent_type}.json"), raw);
-
+        let tool_names = template.tool_names();
         let mut state = AgentState::new(Uuid::new_v4().to_string());
         state.agent_type = Some(agent_type.clone());
         state.run_id = Some(Uuid::new_v4().to_string());
@@ -165,6 +169,8 @@ impl AgentSession {
             skills,
             trace_session_id: Uuid::new_v4().to_string(),
             git_identity,
+            mcp_servers,
+            tool_names,
         })
     }
 
@@ -280,7 +286,11 @@ impl AgentSession {
             true,
             Some(file_context.token_callers.clone()),
         );
-        let executor = executor.with_find_files_runtime(
+        let mcp_runtime = load_mcp_runtime(&self.mcp_servers, &self.tool_names).await;
+        let mcp_tool_definitions = mcp_runtime.definitions.clone();
+        let executor = executor
+            .with_mcp_runtime(mcp_runtime)
+            .with_find_files_runtime(
             file_context.clone(),
             find_metadata,
             Box::new(llm),
@@ -311,7 +321,7 @@ impl AgentSession {
                 ledger: None,
                 is_aborted: Box::new(|| false),
                 deadline_at_ms: None,
-                mcp_tool_definitions: BTreeMap::new(),
+                mcp_tool_definitions,
                 project_profile_hooks: (false, false),
             };
             call_main_prompt(CallMainPromptRequest {
