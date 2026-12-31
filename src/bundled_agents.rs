@@ -464,6 +464,9 @@ pub fn bundled_agent_templates() -> LocalAgentTemplates {
     for (id, template) in crate::bundled_base2::bundled_base2_root_templates() {
         templates.insert(id, template);
     }
+    for (id, template) in crate::bundled_subagents::bundled_subagent_templates() {
+        templates.insert(id, template);
+    }
     templates
 }
 
