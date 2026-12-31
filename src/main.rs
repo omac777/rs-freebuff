@@ -25,22 +25,13 @@ use freebuff::version::compare_versions;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Temporary top-level runtime boundary for async CLI entry paths.
-fn run_on_runtime<F: std::future::Future>(future: F) -> F::Output {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("tokio runtime")
-        .block_on(future)
-}
-
-fn main() -> ExitCode {
+#[tokio::main]
+async fn main() -> ExitCode {
     let raw_args: Vec<String> = env::args().skip(1).collect();
 
     // `doctor` takes its own flags and must run before the normal parser.
     if raw_args.first().map(String::as_str) == Some("doctor") {
-        return run_on_runtime(run_doctor_cli(&raw_args[1..]));
+        return run_doctor_cli(&raw_args[1..]).await;
     }
 
     let args = match parse_args(raw_args.iter().cloned()) {
@@ -63,19 +54,19 @@ fn main() -> ExitCode {
 
     match args.command {
         Some(CliCommand::Login) => {
-            return run_on_runtime(run_login_cli());
+            return run_login_cli().await;
         }
         Some(CliCommand::Doctor) => {
             // Already handled above; keep this arm for completeness.
-            return run_on_runtime(run_doctor_cli(&[]));
+            return run_doctor_cli(&[]).await;
         }
         Some(CliCommand::Import) => {
-            return run_on_runtime(run_import_command());
+            return run_import_command().await;
         }
         None => {}
     }
 
-    match run_on_runtime(run_agent(&raw_args)) {
+    match run_agent(&raw_args).await {
         Ok(status) => ExitCode::from(status.code().unwrap_or(1).clamp(0, 255) as u8),
         Err(error) => {
             eprintln!("{error}");
