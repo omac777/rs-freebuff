@@ -173,6 +173,47 @@ pub fn tool_validation_hint(tool_name: &str) -> Option<&'static str> {
     }
 }
 
+/// Summarize missing required `oldString`/`newString` fields in a
+/// `str_replace` validation failure.
+pub fn summarize_missing_replacement_fields(tool_name: &str, issues: &[Value]) -> Option<String> {
+    if tool_name != "str_replace" && tool_name != "propose_str_replace" {
+        return None;
+    }
+    let mut missing = Vec::new();
+    for issue in issues {
+        let is_missing_string = issue.get("code").and_then(Value::as_str) == Some("invalid_type")
+            && issue.get("expected").and_then(Value::as_str) == Some("string")
+            && issue
+                .get("message")
+                .and_then(Value::as_str)
+                .is_some_and(|message| message.contains("received undefined"));
+        let path = issue.get("path").and_then(Value::as_array);
+        let root = path.and_then(|path| path.first()).and_then(Value::as_str);
+        let index = path.and_then(|path| path.get(1)).and_then(Value::as_u64);
+        let field = path.and_then(|path| path.get(2)).and_then(Value::as_str);
+        if is_missing_string
+            && root == Some("replacements")
+            && let Some(index) = index
+            && matches!(field, Some("oldString" | "newString"))
+        {
+            missing.push(format!(
+                "replacements[{index}].{}",
+                field.unwrap_or_default()
+            ));
+        }
+    }
+    if missing.len() != issues.len() || missing.is_empty() {
+        return None;
+    }
+    let mut lines = vec!["Missing required replacement fields:".to_string()];
+    for field in missing {
+        lines.push(format!("- {field}"));
+    }
+    lines.push(String::new());
+    lines.push("If the intent is deletion, set \"newString\": \"\" explicitly.".to_string());
+    Some(lines.join("\n"))
+}
+
 /// `replacements` that arrived as unparseable text.
 pub fn unparsed_replacements_summary(tool_name: &str, input: &Value) -> Option<String> {
     if tool_name != "str_replace" && tool_name != "propose_str_replace" {
@@ -321,7 +362,13 @@ pub fn parse_raw_tool_call(
             Ok(value) => value,
             Err(details) => {
                 let hint = tool_validation_hint(&tool_name);
-                let summary = unparsed_replacements_summary(&tool_name, &processed.input);
+                let issues: Option<Vec<Value>> = serde_json::from_str(&details).ok();
+                let summary = unparsed_replacements_summary(&tool_name, &processed.input)
+                    .or_else(|| {
+                        issues
+                            .as_deref()
+                            .and_then(|issues| summarize_missing_replacement_fields(&tool_name, issues))
+                    });
                 let body = match summary {
                     Some(summary) => format!("{summary}\n\nRaw validation issues:\n{details}"),
                     None => details,

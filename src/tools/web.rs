@@ -212,6 +212,26 @@ pub struct WebToolContext {
     pub skills: SkillsMap,
 }
 
+impl WebToolContext {
+    /// A context with no web credentials, for tests and offline runs.
+    pub fn disabled() -> Self {
+        Self {
+            web_api: WebApiEnv::new(|_| None, None, None),
+            agent_id: String::new(),
+            agent_step_id: String::new(),
+            client_session_id: String::new(),
+            fingerprint_id: String::new(),
+            user_input_id: String::new(),
+            repo_id: None,
+            repo_url: None,
+            run_metadata: BTreeMap::new(),
+            project_root: PathBuf::from("."),
+            include_home_skills: false,
+            skills: SkillsMap::default(),
+        }
+    }
+}
+
 /// Execute a web-backed or skill tool. Returns None for names it does not own.
 pub fn execute_web_tool(
     context: &WebToolContext,

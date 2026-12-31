@@ -16,6 +16,7 @@ pub mod subtree;
 pub mod terminal;
 pub mod schema;
 pub mod text;
+pub mod tool_executor;
 pub mod tool_input_stream;
 pub mod web;
 pub mod web_api;
