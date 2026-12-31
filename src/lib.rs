@@ -41,6 +41,7 @@ pub mod freebuff_session_api;
 pub mod freebuff_session_wire;
 pub mod client_environment;
 pub mod freebucks_timezone;
+pub mod freebuff_session_response;
 pub mod terminal_safe_text;
 pub mod model_request;
 pub mod project_profile;

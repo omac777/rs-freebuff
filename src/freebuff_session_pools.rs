@@ -86,6 +86,10 @@ pub struct FreebuffFreebucksInfo {
     pub off_peak: Option<BTreeMap<String, FreebuffOffPeakPrice>>,
     #[serde(default)]
     pub plan_required_model_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub quiet_daily_meter: Option<bool>,
+    #[serde(default)]
+    pub upgrade_hidden: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -107,6 +111,10 @@ pub struct FreebuffSessionRateLimit {
     pub counts_admissions: Option<bool>,
     #[serde(default)]
     pub entitlement_breakdown: Option<FreebuffEntitlementBreakdown>,
+    #[serde(default)]
+    pub period: Option<String>,
+    #[serde(default)]
+    pub reset_at: Option<String>,
     pub limit: i64,
     #[serde(default)]
     pub recent_count: i64,
@@ -759,6 +767,8 @@ mod tests {
                     pool_label: Some("Premium".into()),
                     counts_admissions: Some(true),
                     entitlement_breakdown: None,
+                    period: None,
+                    reset_at: None,
                     limit: 5,
                     recent_count: 1,
                 },
@@ -771,6 +781,8 @@ mod tests {
                     pool_label: Some("DeepSeek".into()),
                     counts_admissions: Some(true),
                     entitlement_breakdown: None,
+                    period: None,
+                    reset_at: None,
                     limit: 1,
                     recent_count: 1,
                 },
