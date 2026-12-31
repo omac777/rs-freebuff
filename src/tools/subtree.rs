@@ -216,6 +216,7 @@ mod tests {
                 children: vec![file("main.rs", "src/main.rs")],
             }],
             file_token_scores: scores,
+            token_callers: BTreeMap::new(),
         }
     }
 

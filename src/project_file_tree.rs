@@ -47,6 +47,7 @@ impl FileTreeNode {
 pub struct FileTreeContext {
     pub file_tree: Vec<FileTreeNode>,
     pub file_token_scores: BTreeMap<String, BTreeMap<String, f64>>,
+    pub token_callers: BTreeMap<String, BTreeMap<String, Vec<String>>>,
 }
 
 /// Whether `get_project_file_tree` will shallow-scan this root.

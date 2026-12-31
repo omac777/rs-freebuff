@@ -237,7 +237,12 @@ impl ToolExecutor {
     ) -> Result<Vec<ToolOutputPart>, ToolError> {
         match name {
             "read_files" => {
-                files::read_files(&self.project_root, input, self.windowed_file_reads)
+                files::read_files_with_token_callers(
+                    &self.project_root,
+                    input,
+                    self.windowed_file_reads,
+                    Some(&self.file_context.token_callers),
+                )
             }
             "list_directory" => list_directory_call(&self.project_root, input),
             "glob" => glob_call(&self.project_root, input),

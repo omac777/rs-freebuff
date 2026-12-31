@@ -123,6 +123,55 @@ pub const FREEBUFF_ROOT_AGENT_IDS: &[&str] = &[
     FREEBUFF_PROJECT_UNDERSTANDING_AGENT_ID,
 ];
 
+
+/// Every base3 root id, whichever surface registered it.
+pub const FREEBUFF_BASE3_AGENT_IDS: &[&str] = &[
+    "base3-free-deepseek",
+    "base3-free-deepseek-flash",
+    FREEBUFF_BASE3_FAST_AGENT_ID,
+    "base3-free-mimo",
+    "base3-free-mimo-2-6-pro",
+    "base3-free-minimax-m3",
+    "base3-free-luna",
+    "base3-free-luna-6",
+    "base3-free-gpt-6-1-sol",
+    "base3-free-gpt-6-1-terra",
+    "base3-free-gemini-4-argon",
+    "base3-free-glm",
+    "base3-free-glm-5-3-flash",
+    "base3-free-kimi-k3-eco",
+    "base3-free-luna-es",
+    "base3-free-muse-spark",
+    "base3-free-muse-spark-1-3",
+    "base3-free-ox-alpha",
+    "base3-free-solar-pro4",
+    "base3-free-solar-mini4",
+    "base3-free-space-bunny-alpha",
+    "base3-free-gemini-3-8-flash",
+    "base3-free-catalog",
+];
+
+/// Whether a full agent id names a base3 root.
+pub fn is_base3_agent_id(full_agent_id: &str) -> bool {
+    let parsed = parse_agent_id(full_agent_id);
+    let Some(agent_id) = parsed.agent_id else {
+        return false;
+    };
+    if parsed
+        .publisher_id
+        .as_deref()
+        .is_some_and(|publisher| publisher != "codebuff")
+    {
+        return false;
+    }
+    FREEBUFF_BASE3_AGENT_IDS.contains(&agent_id.as_str())
+}
+
+/// A base3 root skips the symbol index and only uses the file tree.
+pub fn skip_symbol_index_for_agent(full_agent_id: &str) -> bool {
+    is_base3_agent_id(full_agent_id)
+}
+
 /// Whether a full agent id names a Freebuff root agent.
 pub fn is_freebuff_root_agent(full_agent_id: &str) -> bool {
     let parsed = parse_agent_id(full_agent_id);

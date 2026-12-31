@@ -4,7 +4,7 @@
 //! env/image policies in `common/src/util/env-file-path.ts` and
 //! `common/src/constants/images.ts`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -437,6 +437,35 @@ pub fn read_files(
     input: &Value,
     windowed: bool,
 ) -> Result<Vec<ToolOutputPart>, ToolError> {
+    read_files_with_token_callers(cwd, input, windowed, None)
+}
+
+fn attach_referenced_by(
+    mut entry: Value,
+    token_callers: Option<&BTreeMap<String, BTreeMap<String, Vec<String>>>>,
+) -> Value {
+    let Some(callers) = token_callers.and_then(|map| {
+        let path = entry.get("path").and_then(Value::as_str)?;
+        map.get(path)
+    }) else {
+        return entry;
+    };
+    if callers.is_empty() {
+        return entry;
+    }
+    if let Some(object) = entry.as_object_mut() {
+        object.insert("referencedBy".to_string(), json!(callers));
+    }
+    entry
+}
+
+/// Execute `read_files` and attach `referencedBy` from the symbol index.
+pub fn read_files_with_token_callers(
+    cwd: &Path,
+    input: &Value,
+    windowed: bool,
+    token_callers: Option<&BTreeMap<String, BTreeMap<String, Vec<String>>>>,
+) -> Result<Vec<ToolOutputPart>, ToolError> {
     let entries = parse_read_entries(input)?;
     let mut requested_files: Vec<ReadFileRequest> = Vec::new();
     let mut image_paths: Vec<String> = Vec::new();
@@ -503,7 +532,12 @@ pub fn read_files(
         .collect();
     let mut list: Vec<Value> = added_files
         .iter()
-        .map(|entry| json!({"path": entry.path, "content": entry.content}))
+        .map(|entry| {
+            attach_referenced_by(
+                json!({"path": entry.path, "content": entry.content}),
+                token_callers,
+            )
+        })
         .collect();
     for image in &images {
         match image {
@@ -514,21 +548,30 @@ pub fn read_files(
                 ..
             } => {
                 let kb = std::cmp::max(1, (*bytes as f64 / 1024.0).round() as u64);
-                list.push(json!({
-                    "path": path,
-                    "content": format!("[IMAGE] {media_type}, {kb} KB. The image is attached after this result."),
-                }));
+                list.push(attach_referenced_by(
+                    json!({
+                        "path": path,
+                        "content": format!("[IMAGE] {media_type}, {kb} KB. The image is attached after this result."),
+                    }),
+                    token_callers,
+                ));
             }
             ImageReadResult::Error { path, error } => {
-                list.push(json!({"path": path, "content": error}));
+                list.push(attach_referenced_by(
+                    json!({"path": path, "content": error}),
+                    token_callers,
+                ));
             }
         }
     }
     for path in image_paths.iter().skip(MAX_IMAGES_PER_READ_FILES_CALL) {
-        list.push(json!({
-            "path": path,
-            "content": format!("{FILE_READ_ERROR} [Not read: read_files attaches at most {MAX_IMAGES_PER_READ_FILES_CALL} images per call. Read this image in a later call.]"),
-        }));
+        list.push(attach_referenced_by(
+            json!({
+                "path": path,
+                "content": format!("{FILE_READ_ERROR} [Not read: read_files attaches at most {MAX_IMAGES_PER_READ_FILES_CALL} images per call. Read this image in a later call.]"),
+            }),
+            token_callers,
+        ));
     }
 
     let mut parts = vec![ToolOutputPart::Json(Value::Array(list))];
@@ -677,6 +720,33 @@ mod tests {
         assert!(!is_image_path("assets/logo.png.txt"));
         assert!(is_provider_supported_image_media_type("image/webp"));
         assert!(!is_provider_supported_image_media_type("image/bmp"));
+    }
+
+    #[test]
+    fn read_files_attaches_referenced_by_from_callers() {
+        let dir = temp_project("callers");
+        fs::write(dir.join("def.ts"), "export function foo() {}\n").unwrap();
+        let callers = BTreeMap::from([(
+            "def.ts".to_string(),
+            BTreeMap::from([("foo".to_string(), vec!["use.ts".to_string()])]),
+        )]);
+        let parts = read_files_with_token_callers(
+            &dir,
+            &json!({"paths": ["def.ts"]}),
+            false,
+            Some(&callers),
+        )
+        .unwrap();
+        let ToolOutputPart::Json(Value::Array(entries)) = &parts[0] else {
+            panic!("array output");
+        };
+        assert_eq!(entries[0]["referencedBy"]["foo"], json!(["use.ts"]));
+        let plain = read_files(&dir, &json!({"paths": ["def.ts"]}), false).unwrap();
+        let ToolOutputPart::Json(Value::Array(entries)) = &plain[0] else {
+            panic!("array output");
+        };
+        assert!(entries[0].get("referencedBy").is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
