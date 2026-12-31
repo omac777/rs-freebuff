@@ -43,12 +43,31 @@ pub struct FreebuffOffPeakPrice {
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct FreebuffFreebucksWindow {
+    #[serde(default)]
+    pub limit: f64,
+    #[serde(default)]
+    pub spent: f64,
+    #[serde(default)]
+    pub remaining: f64,
+    #[serde(default)]
+    pub reset_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FreebuffFreebucksInfo {
     #[serde(default)]
     pub quota_exempt: Option<bool>,
     pub balance: f64,
     #[serde(default)]
     pub claimable_grant_freebucks: Option<f64>,
+    #[serde(default)]
+    pub daily: FreebuffFreebucksWindow,
+    #[serde(default)]
+    pub spend_without_asking: Option<bool>,
+    #[serde(default)]
+    pub untimed_model_ids: Option<Vec<String>>,
     #[serde(default)]
     pub solo_discount: Option<f64>,
     #[serde(default)]
