@@ -69,6 +69,7 @@ pub mod release;
 pub mod repair_custom_tool_input;
 pub mod repair_tool_json;
 pub mod run_agent_step;
+pub mod run_programmatic_step;
 pub mod skills;
 pub mod stream_chunk;
 pub mod stream_parser;
