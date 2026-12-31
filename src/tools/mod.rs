@@ -211,7 +211,6 @@ impl ToolExecutor {
             "write_file" => edit::write_file(&self.project_root, input),
             "str_replace" => edit::str_replace(&self.project_root, input),
             "apply_patch" => edit::apply_patch(&self.project_root, input),
-            "run_terminal_command" => terminal::run_terminal_command(&self.project_root, input),
             "run_file_change_hooks" => Ok(terminal::run_file_change_hooks(input)),
             "code_search" => code_search::code_search(&self.project_root, input),
             "read_subtree" => subtree::read_subtree(&self.file_context, input),
@@ -246,6 +245,12 @@ impl ToolExecutor {
         tool_names: &[String],
     ) -> Vec<ToolOutputPart> {
         let input = repair_input(name, raw_input);
+        if name == "run_terminal_command" {
+            return match terminal::run_terminal_command(&self.project_root, &input).await {
+                Ok(parts) => parts,
+                Err(error) => vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))],
+            };
+        }
         if name == "read_url" {
             return match read_url::read_url_call(&input).await {
                 Ok(parts) => parts,
@@ -289,6 +294,12 @@ impl ToolExecutor {
         web: &web::WebToolContext,
     ) -> Vec<ToolOutputPart> {
         let input = repair_input(name, raw_input);
+        if name == "run_terminal_command" {
+            return match terminal::run_terminal_command(&self.project_root, &input).await {
+                Ok(parts) => parts,
+                Err(error) => vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))],
+            };
+        }
         if name == "read_url" {
             return match read_url::read_url_call(&input).await {
                 Ok(parts) => parts,

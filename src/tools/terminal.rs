@@ -3,15 +3,16 @@
 //! `common/src/util/shell-mismatch-hint.ts`.
 
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::{Child, Command};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -147,7 +148,7 @@ fn kill_process_group(pid: i32, signal: i32) {
     }
 }
 
-fn stop_process_group(child: &mut Child, pid: i32) {
+async fn stop_process_group(child: &mut Child, pid: i32) {
     kill_process_group(pid, libc::SIGTERM);
     let deadline = Instant::now() + KILL_ESCALATION;
     loop {
@@ -157,11 +158,11 @@ fn stop_process_group(child: &mut Child, pid: i32) {
         if Instant::now() >= deadline {
             break;
         }
-        std::thread::sleep(POLL_INTERVAL);
+        tokio::time::sleep(POLL_INTERVAL).await;
     }
     kill_process_group(pid, libc::SIGKILL);
-    let _ = child.kill();
-    let _ = child.wait();
+    let _ = child.kill().await;
+    let _ = child.wait().await;
 }
 
 fn missing_directory_message(error: &std::io::Error, directory: &Path, label: &str) -> Option<String> {
@@ -263,7 +264,7 @@ fn parse_input(input: &Value) -> Result<TerminalCommandInput, ToolError> {
     })
 }
 
-pub fn run_terminal_command(
+pub async fn run_terminal_command(
     project_root: &Path,
     input: &Value,
 ) -> Result<Vec<ToolOutputPart>, ToolError> {
@@ -295,40 +296,34 @@ pub fn run_terminal_command(
             return Err(ToolError::new(message));
         }
     };
-    let pid = child.id() as i32;
+    let pid = child.id().map(|id| id as i32).unwrap_or(0);
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let stdout_thread = std::thread::spawn(move || read_bounded(stdout_pipe));
-    let stderr_thread = std::thread::spawn(move || read_bounded(stderr_pipe));
+    let stdout_task = tokio::spawn(read_bounded(stdout_pipe));
+    let stderr_task = tokio::spawn(read_bounded(stderr_pipe));
 
-    let deadline = if timeout_seconds >= 0 {
-        Some(Instant::now() + Duration::from_secs(timeout_seconds as u64))
-    } else {
-        None
-    };
     let mut timed_out = false;
     let mut exit_code: Option<i32> = None;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                exit_code = status.code();
-                break;
-            }
-            Ok(None) => {}
-            Err(_) => break,
-        }
-        if let Some(deadline) = deadline
-            && Instant::now() >= deadline
+    if timeout_seconds >= 0 {
+        match tokio::time::timeout(
+            Duration::from_secs(timeout_seconds as u64),
+            child.wait(),
+        )
+        .await
         {
-            timed_out = true;
-            stop_process_group(&mut child, pid);
-            break;
+            Ok(Ok(status)) => exit_code = status.code(),
+            Ok(Err(_)) => {}
+            Err(_) => {
+                timed_out = true;
+                stop_process_group(&mut child, pid).await;
+            }
         }
-        std::thread::sleep(POLL_INTERVAL);
+    } else {
+        exit_code = child.wait().await.ok().and_then(|status| status.code());
     }
 
-    let stdout = stdout_thread.join().unwrap_or_default();
-    let stderr = stderr_thread.join().unwrap_or_default();
+    let stdout = stdout_task.await.unwrap_or_default();
+    let stderr = stderr_task.await.unwrap_or_default();
     let stdout_text = stdout.format();
     let stderr_text = stderr.format();
 
@@ -363,14 +358,16 @@ pub fn run_terminal_command(
     Ok(vec![ToolOutputPart::Json(value)])
 }
 
-fn read_bounded<R: Read + Send + 'static>(reader: Option<R>) -> BoundedOutputBuffer {
+async fn read_bounded<R: AsyncRead + Unpin + Send + 'static>(
+    reader: Option<R>,
+) -> BoundedOutputBuffer {
     let mut buffer = BoundedOutputBuffer::new(COMMAND_OUTPUT_LIMIT);
     let Some(mut reader) = reader else {
         return buffer;
     };
     let mut chunk = [0u8; 8192];
     loop {
-        match reader.read(&mut chunk) {
+        match reader.read(&mut chunk).await {
             Ok(0) => break,
             Ok(read) => {
                 let text = String::from_utf8_lossy(&chunk[..read]);
@@ -423,10 +420,10 @@ fn start_background_command(
             return Err(ToolError::new(message));
         }
     };
-    let process_id = child.id();
+    let process_id = child.id().unwrap_or(0);
     let exit_file = log_directory.join("exit.json");
-    std::thread::spawn(move || {
-        let exit_code = child.wait().ok().and_then(|status| status.code());
+    tokio::spawn(async move {
+        let exit_code = child.wait().await.ok().and_then(|status| status.code());
         let payload = json!({"exitCode": exit_code});
         let write_result = (|| -> std::io::Result<()> {
             let mut file = OpenOptions::new()
@@ -508,13 +505,11 @@ mod tests {
         assert!(hint.contains("never reached its closing EOF line"));
     }
 
-    #[test]
-    fn sync_command_runs_and_reports_exit_code() {
+    #[tokio::test]
+    async fn sync_command_runs_and_reports_exit_code() {
         let dir = std::env::temp_dir();
-        let parts = run_terminal_command(
-            &dir,
-            &json!({"command": "printf 'hello'; printf 'oops' >&2; exit 3"}),
-        )
+        let parts = run_terminal_command(&dir,
+        &json!({"command": "printf 'hello'; printf 'oops' >&2; exit 3"}),).await
         .unwrap();
         let ToolOutputPart::Json(value) = &parts[0] else { panic!() };
         assert_eq!(value["stdout"], "hello");
@@ -522,13 +517,11 @@ mod tests {
         assert_eq!(value["exitCode"], 3);
     }
 
-    #[test]
-    fn sync_command_times_out_and_keeps_output() {
+    #[tokio::test]
+    async fn sync_command_times_out_and_keeps_output() {
         let dir = std::env::temp_dir();
-        let parts = run_terminal_command(
-            &dir,
-            &json!({"command": "printf 'started'; sleep 5", "timeout_seconds": 1}),
-        )
+        let parts = run_terminal_command(&dir,
+        &json!({"command": "printf 'started'; sleep 5", "timeout_seconds": 1}),).await
         .unwrap();
         let ToolOutputPart::Json(value) = &parts[0] else { panic!() };
         assert_eq!(value["stdout"], "started");
@@ -536,13 +529,11 @@ mod tests {
         assert!(value["message"].as_str().unwrap().contains(COMMAND_TIMEOUT_HINT));
     }
 
-    #[test]
-    fn missing_working_directory_is_named() {
+    #[tokio::test]
+    async fn missing_working_directory_is_named() {
         let dir = std::env::temp_dir();
-        let error = run_terminal_command(
-            &dir,
-            &json!({"command": "pwd", "cwd": "definitely-not-a-directory-here"}),
-        )
+        let error = run_terminal_command(&dir,
+        &json!({"command": "pwd", "cwd": "definitely-not-a-directory-here"}),).await
         .unwrap_err();
         assert!(error.message.contains("Working directory"));
         assert!(error.message.contains("does not exist."));
