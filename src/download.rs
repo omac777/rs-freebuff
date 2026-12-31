@@ -1,4 +1,4 @@
-//! Release download client ported from `http.js`, built on `ureq`.
+//! Release download client ported from `http.js`, built on `reqwest`/Tokio.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -133,64 +133,6 @@ fn remove_file_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
-fn build_agent_ureq<E: Fn(&str) -> Option<String>>(
-    config: &ClientConfig,
-    target_url: &str,
-    get_env: &E,
-) -> Result<ureq::Agent, DownloadError> {
-    let parsed = parse_absolute(target_url)
-        .map_err(|_| DownloadError::new(format!("Unsupported URL: {target_url}"), false, None))?;
-    let scheme = parsed.scheme().to_string();
-    let host = hostname(&parsed);
-
-    let no_proxy = get_env("NO_PROXY")
-        .filter(|value| !value.is_empty())
-        .or_else(|| get_env("no_proxy").filter(|value| !value.is_empty()));
-    let bypass_proxy = should_bypass_proxy(no_proxy.as_deref(), &host);
-    let proxy_url = if bypass_proxy {
-        None
-    } else {
-        proxy_url_from_env(get_env, &scheme)
-    };
-
-    let builder = ureq::AgentBuilder::new()
-        .redirects(0)
-        .user_agent(&config.user_agent)
-        .timeout_connect(config.timeout)
-        .timeout_read(config.timeout)
-        .timeout_write(config.timeout);
-
-    let builder = match proxy_url {
-        None => builder,
-        Some(proxy_url) => {
-            let proxy = parse_absolute(&proxy_url).map_err(|_| {
-                DownloadError::new(
-                    format!("Unsupported proxy protocol: {proxy_url}"),
-                    false,
-                    Some(target_url.to_string()),
-                )
-            })?;
-            if proxy.scheme() != "http" && proxy.scheme() != "https" {
-                return Err(DownloadError::new(
-                    format!("Unsupported proxy protocol: {}:", proxy.scheme()),
-                    false,
-                    Some(target_url.to_string()),
-                ));
-            }
-            let proxy = ureq::Proxy::new(&proxy_url).map_err(|error| {
-                DownloadError::new(
-                    format!("Proxy configuration failed: {error}"),
-                    true,
-                    Some(target_url.to_string()),
-                )
-            })?;
-            builder.proxy(proxy)
-        }
-    };
-
-    Ok(builder.build())
-}
-
 static DOWNLOAD_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
 fn download_runtime() -> &'static tokio::runtime::Runtime {
@@ -205,7 +147,7 @@ fn download_runtime() -> &'static tokio::runtime::Runtime {
 
 /// Run a download HTTP future from a sync caller. Callers must not hold a
 /// Tokio runtime on the current thread.
-fn block_on<F: Future>(future: F) -> F::Output {
+pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
     download_runtime().block_on(future)
 }
 
@@ -536,7 +478,8 @@ pub struct ApiStreamResponse {
 }
 
 /// POST JSON and leave the response body unread so the caller can consume an
-/// SSE stream incrementally. Redirects are not followed.
+/// SSE stream incrementally. Redirects are not followed. Sync compatibility
+/// wrapper: buffers the response body through the async client.
 pub fn api_stream_request<E: Fn(&str) -> Option<String>>(
     url: &str,
     body: &serde_json::Value,
@@ -546,31 +489,44 @@ pub fn api_stream_request<E: Fn(&str) -> Option<String>>(
     config: &ClientConfig,
     get_env: &E,
 ) -> Result<ApiStreamResponse, DownloadError> {
-    let agent = build_agent_ureq(config, url, get_env)?;
-    let mut request = agent
+    block_on(api_stream_request_async(
+        url, body, token, user_agent, headers, config, get_env,
+    ))
+}
+
+/// Async POST JSON for a streaming response. Returns the status and response.
+pub async fn api_stream_request_async<E: Fn(&str) -> Option<String>>(
+    url: &str,
+    body: &serde_json::Value,
+    token: &str,
+    user_agent: &str,
+    headers: &[(&str, &str)],
+    config: &ClientConfig,
+    get_env: &E,
+) -> Result<ApiStreamResponse, DownloadError> {
+    let client = build_client(config, url, get_env)?;
+    let mut request = client
         .post(url)
-        .set("authorization", &format!("Bearer {token}"))
-        .set("content-type", "application/json")
-        .set("user-agent", user_agent);
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(reqwest::header::USER_AGENT, user_agent);
     for (name, value) in headers {
-        request = request.set(name, value);
+        request = request.header(*name, *value);
     }
-    let result = request.send_string(&body.to_string());
-    let response = match result {
-        Ok(response) => response,
-        Err(ureq::Error::Status(_, response)) => response,
-        Err(ureq::Error::Transport(error)) => {
-            return Err(DownloadError::new(
-                format!("Request failed: {error}"),
-                true,
-                Some(url.to_string()),
-            ));
-        }
-    };
-    let status = response.status();
+    let response = request
+        .body(body.to_string())
+        .send()
+        .await
+        .map_err(|error| {
+            DownloadError::new(format!("Request failed: {error}"), true, Some(url.to_string()))
+        })?;
+    let status = response.status().as_u16();
+    let bytes = response.bytes().await.map_err(|error| {
+        DownloadError::new(format!("Request failed: {error}"), true, Some(url.to_string()))
+    })?;
     Ok(ApiStreamResponse {
         status,
-        reader: Box::new(response.into_reader()),
+        reader: Box::new(io::Cursor::new(bytes)),
     })
 }
 

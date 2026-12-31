@@ -3,7 +3,6 @@
 //! Fetches a page with SSRF checks on every hop, manual redirects, a timeout,
 //! a response size limit, and HTML/Markdown/JSON text extraction.
 
-use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::time::Duration;
 
@@ -12,6 +11,7 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use super::{ToolError, ToolOutputPart};
+use crate::download::block_on;
 
 const DEFAULT_MAX_CHARS: usize = 20_000;
 const MAX_RESPONSE_BYTES: usize = 2_000_000;
@@ -211,37 +211,47 @@ fn is_redirect_status(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
-fn fetch_once(
+async fn fetch_once_async(
     url: &Url,
-    agent: &ureq::Agent,
+    client: &reqwest::Client,
 ) -> Result<(u16, String, String, String, Vec<u8>), String> {
-    let response = match agent
+    let response = client
         .get(url.as_str())
-        .set(
+        .header(
             "accept",
             "text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.8",
         )
-        .set("accept-language", "en-US,en;q=0.9")
-        .set("user-agent", USER_AGENT)
-        .call()
-    {
-        Ok(response) => response,
-        Err(ureq::Error::Status(_, response)) => response,
-        Err(ureq::Error::Transport(error)) => {
-            let message = error.to_string();
-            let lower = message.to_lowercase();
-            if lower.contains("timed out") || lower.contains("timeout") {
-                return Err(format!("Timed out after {FETCH_TIMEOUT_MS} ms"));
+        .header("accept-language", "en-US,en;q=0.9")
+        .header("user-agent", USER_AGENT)
+        .send()
+        .await
+        .map_err(|error| {
+            if error.is_timeout() {
+                format!("Timed out after {FETCH_TIMEOUT_MS} ms")
+            } else {
+                error.to_string()
             }
-            return Err(message);
-        }
+        })?;
+    let status = response.status().as_u16();
+    let status_text = response
+        .status()
+        .canonical_reason()
+        .unwrap_or("")
+        .to_string();
+    let header_string = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string()
     };
-    let status = response.status();
-    let status_text = response.status_text().to_string();
-    let location = response.header("location").unwrap_or("").to_string();
-    let content_type = response.header("content-type").unwrap_or("").to_string();
+    let location = header_string("location");
+    let content_type = header_string("content-type");
     let content_length = response
-        .header("content-length")
+        .headers()
+        .get("content-length")
+        .and_then(|value| value.to_str().ok())
         .and_then(|value| value.trim().parse::<usize>().ok());
     if let Some(length) = content_length
         && length > MAX_RESPONSE_BYTES
@@ -252,15 +262,20 @@ fn fetch_once(
         // The redirect's own body is never read.
         return Ok((status, status_text, location, content_type, Vec::new()));
     }
+    let mut response = response;
     let mut body = Vec::new();
-    let limit = MAX_RESPONSE_BYTES as u64 + 1;
-    response
-        .into_reader()
-        .take(limit)
-        .read_to_end(&mut body)
-        .map_err(|error| error.to_string())?;
-    if body.len() > MAX_RESPONSE_BYTES {
-        return Err(format!("Response exceeded {MAX_RESPONSE_BYTES} bytes"));
+    loop {
+        let chunk = response
+            .chunk()
+            .await
+            .map_err(|error| error.to_string())?;
+        let Some(chunk) = chunk else {
+            break;
+        };
+        if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            return Err(format!("Response exceeded {MAX_RESPONSE_BYTES} bytes"));
+        }
+        body.extend_from_slice(&chunk);
     }
     Ok((status, status_text, location, content_type, body))
 }
@@ -555,16 +570,32 @@ pub fn read_url_with(
     lookup_host: HostLookup<'_>,
     is_blocked: AddressPolicy<'_>,
 ) -> Value {
+    block_on(read_url_with_async(
+        url, max_chars, resolve_dns, lookup_host, is_blocked,
+    ))
+}
+
+/// Async version of [`read_url_with`].
+pub async fn read_url_with_async(
+    url: &str,
+    max_chars: usize,
+    resolve_dns: bool,
+    lookup_host: HostLookup<'_>,
+    is_blocked: AddressPolicy<'_>,
+) -> Value {
     let Ok(mut current) = Url::parse(url) else {
         return error_result(Some(url), "Invalid URL");
     };
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout_connect(Duration::from_millis(FETCH_TIMEOUT_MS))
-        .timeout_read(Duration::from_millis(FETCH_TIMEOUT_MS))
-        .timeout_write(Duration::from_millis(FETCH_TIMEOUT_MS))
+    let client = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_millis(FETCH_TIMEOUT_MS))
+        .read_timeout(Duration::from_millis(FETCH_TIMEOUT_MS))
         .user_agent(USER_AGENT)
-        .build();
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => return error_result(Some(url), &error.to_string()),
+    };
 
     let mut redirects = 0usize;
     loop {
@@ -575,7 +606,7 @@ pub fn read_url_with(
         {
             return error_result(Some(url), &error);
         }
-        let (status, status_text, location, content_type, body) = match fetch_once(&current, &agent)
+        let (status, status_text, location, content_type, body) = match fetch_once_async(&current, &client).await
         {
             Ok(result) => result,
             Err(error) => return error_result(Some(url), &error),

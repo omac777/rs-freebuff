@@ -5,7 +5,6 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::Read;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -18,6 +17,7 @@ use crate::agent_id::{
     resolve_trusted_agent_publishers,
 };
 use crate::agent_template::{AgentTemplate, LocalAgentTemplates};
+use crate::download::block_on;
 
 pub const AGENT_TRUST_GATE_HEADER: &str = "x-codebuff-agent-trust-gate";
 pub const AGENT_TRUST_GATE_HEADER_VALUE: &str = "1";
@@ -57,6 +57,46 @@ impl Default for AgentTemplateRegistry {
     fn default() -> Self {
         Self::from_process_env()
     }
+}
+
+async fn fetch_registry_json_async(url: &str, api_key: &str) -> Option<Value> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(REQUEST_TIMEOUT)
+        .read_timeout(REQUEST_TIMEOUT)
+        .build()
+        .ok()?;
+    let mut backoff = RETRY_BACKOFF_BASE_MS;
+    for attempt in 0..=MAX_RETRIES {
+        let result = client
+            .get(url)
+            .header("Authorization", format!("Bearer {api_key}"))
+            .header(AGENT_TRUST_GATE_HEADER, AGENT_TRUST_GATE_HEADER_VALUE)
+            .send()
+            .await;
+        let retry = match result {
+            Ok(response) => {
+                let status = response.status().as_u16();
+                if (200..300).contains(&status) {
+                    let body = response.text().await.ok()?;
+                    return serde_json::from_str::<Value>(&body).ok();
+                } else if AgentTemplateRegistry::is_retryable_status(status)
+                    && attempt < MAX_RETRIES
+                {
+                    true
+                } else {
+                    return None;
+                }
+            }
+            Err(_) => attempt < MAX_RETRIES,
+        };
+        if !retry {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(backoff)).await;
+        backoff = (backoff * 2).min(RETRY_BACKOFF_MAX_MS);
+    }
+    None
 }
 
 impl AgentTemplateRegistry {
@@ -217,51 +257,10 @@ impl AgentTemplateRegistry {
             base_url.trim_end_matches('/')
         );
 
-        let agent = ureq::AgentBuilder::new()
-            .redirects(0)
-            .timeout_connect(REQUEST_TIMEOUT)
-            .timeout_read(REQUEST_TIMEOUT)
-            .timeout_write(REQUEST_TIMEOUT)
-            .build();
-
-        let mut backoff = RETRY_BACKOFF_BASE_MS;
-        let mut json: Option<Value> = None;
-        for attempt in 0..=MAX_RETRIES {
-            let result = agent
-                .get(&url)
-                .set("Authorization", &format!("Bearer {api_key}"))
-                .set(AGENT_TRUST_GATE_HEADER, AGENT_TRUST_GATE_HEADER_VALUE)
-                .call();
-            let retry = match result {
-                Ok(response) => {
-                    let status = response.status();
-                    if (200..300).contains(&status) {
-                        let mut body = String::new();
-                        if response.into_reader().read_to_string(&mut body).is_ok() {
-                            json = serde_json::from_str::<Value>(&body).ok();
-                        }
-                        false
-                    } else if Self::is_retryable_status(status) && attempt < MAX_RETRIES {
-                        true
-                    } else {
-                        return Ok(None);
-                    }
-                }
-                Err(ureq::Error::Status(status, _)) => {
-                    if Self::is_retryable_status(status) && attempt < MAX_RETRIES {
-                        true
-                    } else {
-                        return Ok(None);
-                    }
-                }
-                Err(ureq::Error::Transport(_)) => attempt < MAX_RETRIES,
-            };
-            if !retry {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(backoff));
-            backoff = (backoff * 2).min(RETRY_BACKOFF_MAX_MS);
-        }
+        let json = match block_on(fetch_registry_json_async(&url, &api_key)) {
+            Some(value) => Some(value),
+            None => return Ok(None),
+        };
         let Some(Value::Object(response)) = json else {
             return Ok(None);
         };

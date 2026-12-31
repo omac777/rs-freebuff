@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use regex::Regex;
 
 use crate::doctor::{Finding, Severity};
+use crate::download::block_on;
 
 const CLOCK_SKEW_WARN_MS: i64 = 20_000;
 const CLOCK_SKEW_ERROR_MS: i64 = 5 * 60_000;
@@ -134,26 +135,43 @@ fn now_ms() -> i64 {
 
 /// Read the HTTP `Date` header with a HEAD request. Redirects are not followed.
 pub fn read_clock_skew(url: &str) -> ClockReading {
+    block_on(read_clock_skew_async(url))
+}
+
+/// Async version of [`read_clock_skew`].
+pub async fn read_clock_skew_async(url: &str) -> ClockReading {
     let started = now_ms();
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout_connect(NETWORK_TIMEOUT)
-        .timeout_read(NETWORK_TIMEOUT)
-        .timeout_write(NETWORK_TIMEOUT)
-        .build();
-    let response = match agent.head(url).call() {
-        Ok(response) => response,
-        Err(ureq::Error::Status(_, response)) => response,
-        Err(ureq::Error::Transport(error)) => {
-            let ended = now_ms();
-            let _ = ended;
+    let client = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(NETWORK_TIMEOUT)
+        .read_timeout(NETWORK_TIMEOUT)
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => {
             return ClockReading::Error(
-                classify_network_error_text(&error.to_string()).why().to_string(),
+                classify_network_error_text(&error.to_string())
+                    .why()
+                    .to_string(),
+            );
+        }
+    };
+    let response = match client.head(url).send().await {
+        Ok(response) => response,
+        Err(error) => {
+            return ClockReading::Error(
+                classify_network_error_text(&error.to_string())
+                    .why()
+                    .to_string(),
             );
         }
     };
     let ended = now_ms();
-    let header = response.header("date").map(str::to_string);
+    let header = response
+        .headers()
+        .get("date")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
     drop(response);
     let Some(header) = header else {
         return ClockReading::Error("no-date".to_string());
@@ -249,27 +267,30 @@ pub struct EndpointResult {
     pub outcome: ProbeOutcome,
 }
 
-fn probe_client() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout_connect(NETWORK_TIMEOUT)
-        .timeout_read(NETWORK_TIMEOUT)
-        .timeout_write(NETWORK_TIMEOUT)
+fn probe_client() -> Option<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(NETWORK_TIMEOUT)
+        .read_timeout(NETWORK_TIMEOUT)
         .user_agent(concat!("freebuff-doctor/", env!("CARGO_PKG_VERSION")))
         .build()
+        .ok()
 }
 
 pub fn probe_endpoint(endpoint: Endpoint) -> EndpointResult {
+    block_on(probe_endpoint_async(endpoint))
+}
+
+pub async fn probe_endpoint_async(endpoint: Endpoint) -> EndpointResult {
     let started = now_ms();
-    let agent = probe_client();
-    let outcome = match agent.get(&endpoint.url).call() {
-        Ok(response) => ProbeOutcome::Ok {
-            status: response.status(),
+    let outcome = match probe_client() {
+        Some(client) => match client.get(&endpoint.url).send().await {
+            Ok(response) => ProbeOutcome::Ok {
+                status: response.status().as_u16(),
+            },
+            Err(error) => ProbeOutcome::Err(classify_network_error_text(&error.to_string())),
         },
-        Err(ureq::Error::Status(status, _)) => ProbeOutcome::Ok { status },
-        Err(ureq::Error::Transport(error)) => {
-            ProbeOutcome::Err(classify_network_error_text(&error.to_string()))
-        }
+        None => ProbeOutcome::Err(classify_network_error_text("client build failed")),
     };
     EndpointResult {
         endpoint,
