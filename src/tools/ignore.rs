@@ -47,7 +47,7 @@ pub struct DirIgnore {
     pub ig: Gitignore,
 }
 
-fn build_ignore(root: &Path, lines: &[String]) -> Gitignore {
+pub(crate) fn build_ignore(root: &Path, lines: &[String]) -> Gitignore {
     let mut builder = GitignoreBuilder::new(root);
     for line in lines {
         let _ = builder.add_line(None, line);
@@ -66,6 +66,22 @@ pub fn create_default_ignore(allow_env_template: bool) -> Gitignore {
     build_ignore(Path::new("."), &lines)
 }
 
+/// The default ignore rules plus extra gitignore-style patterns.
+pub(crate) fn create_default_ignore_with_extra(
+    allow_env_template: bool,
+    extra: &[String],
+) -> Gitignore {
+    let mut lines: Vec<String> = DEFAULT_IGNORED_PATHS
+        .iter()
+        .filter(|pattern| {
+            !(allow_env_template && (**pattern == ".env" || **pattern == ".env.*"))
+        })
+        .map(|pattern| (*pattern).to_string())
+        .collect();
+    lines.extend(extra.iter().cloned());
+    build_ignore(Path::new("."), &lines)
+}
+
 fn add_ignore_file_contents(lines: &mut Vec<String>, contents: &str) {
     for line in contents.split('\n') {
         let line = line.trim();
@@ -76,7 +92,7 @@ fn add_ignore_file_contents(lines: &mut Vec<String>, contents: &str) {
     }
 }
 
-fn parse_ignore_dir(
+pub(crate) fn parse_ignore_dir(
     full_dir_path: &Path,
     explicit_read: bool,
     throw_on_read_error: bool,
@@ -207,7 +223,7 @@ pub struct ProjectFileListing {
     pub scan_limit: Option<String>,
 }
 
-fn is_valid_project_root(dir: &Path) -> bool {
+pub(crate) fn is_valid_project_root(dir: &Path) -> bool {
     let home = std::env::var_os("HOME")
         .map(std::path::PathBuf::from)
         .map(|path| normalize_path(&absolute_path(&path)));

@@ -39,7 +39,7 @@ fn is_hidden_read_status(content: &str) -> bool {
 }
 
 /// Read a file for editing, without display limits or env policy.
-fn read_optional_file(cwd: &Path, file_path: &str) -> Option<String> {
+pub(crate) fn read_optional_file(cwd: &Path, file_path: &str) -> Option<String> {
     let requests = vec![ReadFileRequest {
         path: file_path.to_string(),
         offset: None,

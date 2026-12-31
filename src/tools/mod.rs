@@ -7,18 +7,23 @@ pub mod edit;
 pub mod files;
 pub mod ignore;
 pub mod paths;
+pub mod propose;
+pub mod read_url;
 pub mod session;
+pub mod subtree;
 pub mod terminal;
 pub mod text;
 pub mod web;
 pub mod web_api;
 
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use serde_json::{Map, Value, json};
 
 use crate::agent_state::AgentState;
 use crate::agent_stream::FunctionTool;
+use crate::project_file_tree::FileTreeContext;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolError {
@@ -47,10 +52,13 @@ pub enum ToolOutputPart {
     Media { data: String, media_type: String },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ToolExecutor {
     pub project_root: PathBuf,
     pub windowed_file_reads: bool,
+    pub file_context: FileTreeContext,
+    pub run_id: String,
+    proposed: Mutex<propose::ProposedContentStore>,
 }
 
 impl ToolExecutor {
@@ -58,12 +66,31 @@ impl ToolExecutor {
         Self {
             project_root: project_root.into(),
             windowed_file_reads: false,
+            file_context: FileTreeContext::default(),
+            run_id: "run".to_string(),
+            proposed: Mutex::new(propose::ProposedContentStore::default()),
         }
     }
 
     pub fn with_windowed_file_reads(mut self, windowed: bool) -> Self {
         self.windowed_file_reads = windowed;
         self
+    }
+
+    pub fn with_file_context(mut self, file_context: FileTreeContext) -> Self {
+        self.file_context = file_context;
+        self
+    }
+
+    pub fn with_run_id(mut self, run_id: impl Into<String>) -> Self {
+        self.run_id = run_id.into();
+        self
+    }
+
+    /// Access the proposed-content store (for example to clear it when a run
+    /// completes).
+    pub fn proposed_content(&self) -> &Mutex<propose::ProposedContentStore> {
+        &self.proposed
     }
 
     fn execute_local(
@@ -83,6 +110,16 @@ impl ToolExecutor {
             "run_terminal_command" => terminal::run_terminal_command(&self.project_root, input),
             "run_file_change_hooks" => Ok(terminal::run_file_change_hooks(input)),
             "code_search" => code_search::code_search(&self.project_root, input),
+            "read_url" => read_url::read_url_call(input),
+            "read_subtree" => subtree::read_subtree(&self.file_context, input),
+            "propose_write_file" => {
+                let mut store = self.proposed.lock().unwrap_or_else(|e| e.into_inner());
+                propose::propose_write_file(&mut store, &self.run_id, &self.project_root, input)
+            }
+            "propose_str_replace" => {
+                let mut store = self.proposed.lock().unwrap_or_else(|e| e.into_inner());
+                propose::propose_str_replace(&mut store, &self.run_id, &self.project_root, input)
+            }
             _ => Err(ToolError::new(format!("Unknown tool: {name}"))),
         }
     }
@@ -439,7 +476,92 @@ pub fn tool_definitions() -> Vec<FunctionTool> {
                 "required": ["files"]
             }),
         ),
+        FunctionTool::new(
+            "read_url",
+            READ_URL_DESCRIPTION,
+            json!({
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "The URL to read. Must use http:// or https://."},
+                    "objective": {"type": "string", "minLength": 1, "maxLength": 5000, "description": "What to find on the page. Leave out to read it in order."},
+                    "live": {"type": "boolean", "description": "Get a fresh copy. Use only for recent facts."},
+                    "max_chars": {"type": "integer", "minimum": 1000, "maximum": 50000, "default": 20000, "description": "Max characters. Default 20,000."}
+                },
+                "required": ["url"]
+            }),
+        ),
+        FunctionTool::new(
+            "read_subtree",
+            &read_subtree_description(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "List of paths to directories or files. Relative to the project root. If omitted, the entire project tree is used."
+                    },
+                    "maxTokens": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": 4000,
+                        "description": "Maximum token budget for the subtree blob; the tree will be truncated to fit within this budget by first dropping file variables and then removing the most-nested files and directories."
+                    }
+                }
+            }),
+        ),
+        FunctionTool::new(
+            "propose_write_file",
+            propose::PROPOSE_WRITE_FILE_DESCRIPTION,
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "minLength": 1, "description": "Path to the file relative to the **project root**"},
+                    "instructions": {"type": "string", "description": "What the change is intended to do in only one sentence."},
+                    "content": {"type": "string", "description": "Complete file content to write to the file."}
+                },
+                "required": ["path", "content"]
+            }),
+        ),
+        FunctionTool::new(
+            "propose_str_replace",
+            propose::PROPOSE_STR_REPLACE_DESCRIPTION,
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "minLength": 1, "description": "The path to the file to edit."},
+                    "replacements": {
+                        "type": "array",
+                        "minItems": 1,
+                        "description": "Array of replacements to make.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "oldString": {"type": "string", "minLength": 1, "description": "The string to replace. This must be an *exact match* of the string you want to replace, including whitespace and punctuation."},
+                                "newString": {"type": "string", "description": "The string to replace the corresponding oldString with. Can be empty to delete."},
+                                "allowMultiple": {"type": "boolean", "default": false, "description": "Whether to allow multiple replacements of oldString."}
+                            },
+                            "required": ["oldString", "newString"]
+                        }
+                    }
+                },
+                "required": ["path", "replacements"]
+            }),
+        ),
     ]
+}
+
+pub const READ_URL_DESCRIPTION: &str = "Read the text of a web page. Use it instead of curl.";
+
+pub fn read_subtree_description() -> String {
+    let example = serde_json::to_string_pretty(&json!({
+        "paths": ["src", "package.json"],
+        "maxTokens": 4000
+    }))
+    .unwrap_or_default();
+    format!(
+        "Example:\n<read_subtree_params_example>\n{example}\n</read_subtree_params_example>\n\nPurpose: Read a directory subtree and return a blob containing subdirectories, file names, and parsed variable/functions names from source files. For files, return only the parsed variable names. If no paths are provided, returns the entire project tree. The output is truncated to fit within the provided token budget.\n\n- Use this tool on particular subdirectories when you need to know all the nested files and directories. E.g. for a refactoring task, or to understand a particular part of the codebase.\n- In normal use, don't set maxTokens beyond 10,000."
+    )
 }
 
 // ---------------------------------------------------------------- input repair
@@ -740,6 +862,21 @@ fn repair_web_search(input: &Value) -> Value {
     Value::Object(repaired)
 }
 
+/// An out-of-range `max_chars` is clamped rather than refused.
+fn repair_read_url(input: &Value) -> Value {
+    let Some(object) = input.as_object() else {
+        return input.clone();
+    };
+    let mut repaired = object.clone();
+    if let Some(Value::Number(number)) = repaired.get("max_chars")
+        && let Some(value) = number.as_f64()
+    {
+        let clamped = value.clamp(1_000.0, 50_000.0);
+        repaired.insert("max_chars".to_string(), json!(clamped));
+    }
+    Value::Object(repaired)
+}
+
 fn repair_apply_patch(input: &Value) -> Value {
     let Some(object) = input.as_object() else {
         return input.clone();
@@ -766,6 +903,8 @@ pub fn repair_input(name: &str, input: &Value) -> Value {
         "suggest_followups" => repair_suggest_followups(input),
         "render_ui" => repair_render_ui(input),
         "web_search" => repair_web_search(input),
+        "propose_str_replace" => repair_str_replace(input),
+        "read_url" => repair_read_url(input),
         _ => input.clone(),
     }
 }
