@@ -20,6 +20,7 @@ pub struct ReqwestStepModel {
     client: AsyncHttpClient,
     base_url: String,
     cancel: Option<AsyncCancel>,
+    extra_metadata: BTreeMap<String, Value>,
 }
 
 impl ReqwestStepModel {
@@ -28,7 +29,15 @@ impl ReqwestStepModel {
             client,
             base_url: base_url.into(),
             cancel: None,
+            extra_metadata: BTreeMap::new(),
         }
+    }
+
+    /// Add session metadata to every request (trace id, git identity, repo
+    /// snapshot). Request metadata overrides these keys.
+    pub fn with_extra_metadata(mut self, metadata: BTreeMap<String, Value>) -> Self {
+        self.extra_metadata = metadata;
+        self
     }
 
     pub fn with_cancel(mut self, cancel: AsyncCancel) -> Self {
@@ -44,6 +53,13 @@ impl ReqwestStepModel {
         config.client_id = request.client_session_id.clone();
         config.cost_mode = request.cost_mode.clone();
         config.acting_user_id = request.user_id.clone();
+        for (key, value) in &self.extra_metadata {
+            let text = match value {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+            config.extra_metadata.insert(key.clone(), text);
+        }
         if let Some(metadata) = &request.extra_codebuff_metadata {
             for (key, value) in metadata {
                 let text = match value {
@@ -171,5 +187,22 @@ mod tests {
         assert_eq!(config.acting_user_id.as_deref(), Some("user"));
         assert_eq!(config.extra_metadata.get("custom").map(String::as_str), Some("x"));
         assert_eq!(config.extra_metadata.get("number").map(String::as_str), Some("3"));
+    }
+
+    #[test]
+    fn model_session_metadata_reaches_config_and_request_wins() {
+        let client = AsyncHttpClient::new(AsyncHttpConfig::default()).unwrap();
+        let model = ReqwestStepModel::new(client, "https://example.test").with_extra_metadata(
+            BTreeMap::from([
+                ("trace_session_id".to_string(), json!("trace-1")),
+                ("custom".to_string(), json!("session")),
+            ]),
+        );
+        let config = model.stream_config(&request());
+        assert_eq!(
+            config.extra_metadata.get("trace_session_id").map(String::as_str),
+            Some("trace-1")
+        );
+        assert_eq!(config.extra_metadata.get("custom").map(String::as_str), Some("x"));
     }
 }

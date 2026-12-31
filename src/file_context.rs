@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::process::Command;
 
 use crate::code_map::{self, FileTokenData, SourceReader};
@@ -208,6 +208,80 @@ impl ProjectFileContext {
         self.file_tree = index.file_tree;
         self.file_token_scores = index.file_token_scores;
         self.token_callers = index.token_callers;
+    }
+}
+
+/// Project `git_changes` down to the exportable aggregate contract. Never
+/// includes paths, branch names, or raw patch fields.
+pub fn to_repo_snapshot(git_changes: &GitChanges) -> Option<Value> {
+    let mut object = serde_json::Map::new();
+    let mut put = |key: &str, value: Option<Value>| {
+        if let Some(value) = value {
+            object.insert(key.to_string(), value);
+        }
+    };
+    put("gitAvailable", git_changes.git_available.map(Value::Bool));
+    put(
+        "repositoryVisibility",
+        git_changes
+            .repository_visibility
+            .as_ref()
+            .map(|value| Value::String(value.clone())),
+    );
+    put("fileCount", git_changes.file_count.map(|value| json!(value)));
+    put(
+        "fileCountIsLowerBound",
+        git_changes.file_count_is_lower_bound.map(Value::Bool),
+    );
+    put(
+        "testFileCount",
+        git_changes.test_file_count.map(|value| json!(value)),
+    );
+    put("commitCount", git_changes.commit_count.map(|value| json!(value)));
+    put(
+        "historyIsShallow",
+        git_changes.history_is_shallow.map(Value::Bool),
+    );
+    put(
+        "historyScanTruncated",
+        git_changes.history_scan_truncated.map(Value::Bool),
+    );
+    if !git_changes.commit_date_percentiles.is_empty() {
+        put(
+            "commitDatePercentiles",
+            Some(json!(git_changes.commit_date_percentiles)),
+        );
+    }
+    put(
+        "mergedPullRequestCount",
+        git_changes
+            .merged_pull_request_count
+            .map(|value| json!(value)),
+    );
+    put(
+        "humanContributorCount",
+        git_changes.human_contributor_count.map(|value| json!(value)),
+    );
+    put(
+        "botContributorCount",
+        git_changes.bot_contributor_count.map(|value| json!(value)),
+    );
+    put(
+        "contributorCount",
+        git_changes.contributor_count.map(|value| json!(value)),
+    );
+    put(
+        "changedFileCount",
+        git_changes.changed_file_count.map(|value| json!(value)),
+    );
+    put(
+        "changedFileScanTruncated",
+        git_changes.changed_file_scan_truncated.map(Value::Bool),
+    );
+    if object.is_empty() {
+        None
+    } else {
+        Some(Value::Object(object))
     }
 }
 
@@ -806,6 +880,54 @@ mod tests {
         assert!(is_test_file_path("tests/core.ts"));
         assert!(is_test_file_path("pkg/HandlerTest.java"));
         assert!(!is_test_file_path("src/main.rs"));
+    }
+
+    #[test]
+    fn repo_snapshot_keeps_aggregates_and_drops_paths_and_patches() {
+        let changes = GitChanges {
+            git_available: Some(true),
+            branch: Some("feature/secret".to_string()),
+            changed_files: Some(vec!["src/private.ts".to_string()]),
+            changed_file_count: Some(1),
+            changed_file_scan_truncated: Some(false),
+            repository_visibility: Some("private".to_string()),
+            commit_count: Some(4471),
+            history_is_shallow: Some(false),
+            history_scan_truncated: Some(false),
+            commit_date_percentiles: BTreeMap::from([(
+                "p50".to_string(),
+                "2023-01-09".to_string(),
+            )]),
+            merged_pull_request_count: Some(812),
+            human_contributor_count: Some(34),
+            bot_contributor_count: Some(2),
+            contributor_count: Some(36),
+            file_count: Some(8123),
+            file_count_is_lower_bound: Some(false),
+            test_file_count: Some(611),
+            status: Some("On branch feature/secret".to_string()),
+            diff: Some("diff --git a/src/private.ts b/src/private.ts".to_string()),
+            diff_cached: None,
+            last_commit_messages: Some("Raise the floor".to_string()),
+        };
+        let snapshot = to_repo_snapshot(&changes).unwrap();
+        let text = snapshot.to_string();
+        for forbidden in [
+            "branch",
+            "changedFiles",
+            "status",
+            "diff",
+            "lastCommitMessages",
+            "feature/secret",
+            "private.ts",
+            "Raise the floor",
+        ] {
+            assert!(!text.contains(forbidden), "{forbidden}");
+        }
+        assert_eq!(snapshot["gitAvailable"], true);
+        assert_eq!(snapshot["fileCount"], 8123);
+        assert_eq!(snapshot["commitDatePercentiles"]["p50"], "2023-01-09");
+        assert_eq!(to_repo_snapshot(&GitChanges::default()), None);
     }
 
     #[test]

@@ -14,10 +14,11 @@ use crate::agent_state::AgentState;
 use crate::agent_stream::AgentStreamConfig;
 use crate::async_http::{AsyncHttpClient, AsyncHttpConfig};
 use crate::client_tools::TerminalClientToolHandler;
-use crate::file_context::{ProjectFileContext, build_project_file_context};
+use crate::file_context::{ProjectFileContext, build_project_file_context, to_repo_snapshot};
 use crate::find_files::FindFilesMetadata;
 use crate::find_files_runtime::{LocalRequestFilesClient, ReqwestFindFilesLlm};
 use crate::free_agents::skip_symbol_index_for_agent;
+use crate::git_identity::{GitIdentity, get_git_identity};
 use crate::main_prompt::{
     CallMainPromptRequest, MainPromptSessionState, call_main_prompt,
 };
@@ -109,6 +110,8 @@ pub struct AgentSession {
     agent_type: String,
     session_state: MainPromptSessionState,
     skills: SkillsMap,
+    trace_session_id: String,
+    git_identity: Option<GitIdentity>,
 }
 
 impl AgentSession {
@@ -134,7 +137,10 @@ impl AgentSession {
         raw["id"] = Value::String(agent_type.clone());
 
         let skip_symbol_index = skip_symbol_index_for_agent(&agent_type);
-        let mut file_context = build_project_file_context(&config.cwd, skip_symbol_index).await;
+        let (mut file_context, git_identity) = tokio::join!(
+            build_project_file_context(&config.cwd, skip_symbol_index),
+            get_git_identity(&config.cwd),
+        );
         let skills = load_skills(&config.cwd, None, true);
         file_context.include_home_skills = true;
         file_context.skills = skills
@@ -157,6 +163,8 @@ impl AgentSession {
                 main_agent_state: state,
             },
             skills,
+            trace_session_id: Uuid::new_v4().to_string(),
+            git_identity,
         })
     }
 
@@ -190,7 +198,25 @@ impl AgentSession {
         })
         .map_err(|error| AgentSessionError(error.to_string()))?;
         let find_files_http = http.clone();
-        let model = ReqwestStepModel::new(http, config.base_url.clone());
+        let mut session_metadata = BTreeMap::new();
+        session_metadata.insert(
+            "trace_session_id".to_string(),
+            Value::String(self.trace_session_id.clone()),
+        );
+        if let Some(snapshot) = to_repo_snapshot(&self.session_state.file_context.git_changes) {
+            session_metadata.insert(
+                "repo_snapshot".to_string(),
+                Value::String(snapshot.to_string()),
+            );
+        }
+        if let Some(identity) = &self.git_identity {
+            session_metadata.insert(
+                "git_identity".to_string(),
+                Value::String(identity.to_json().to_string()),
+            );
+        }
+        let model = ReqwestStepModel::new(http, config.base_url.clone())
+            .with_extra_metadata(session_metadata);
 
         let file_context = self.session_state.file_context.clone();
         let registry = AgentTemplateRegistry::new(
