@@ -14,7 +14,9 @@ pub mod session;
 pub mod spawn_agent_utils;
 pub mod subtree;
 pub mod terminal;
+pub mod schema;
 pub mod text;
+pub mod tool_input_stream;
 pub mod web;
 pub mod web_api;
 
@@ -344,9 +346,53 @@ pub fn build_run_terminal_command_description(attribution: bool) -> String {
     body.trim().to_string()
 }
 
-/// The local, session, and web tool definitions together.
+/// The spawn tool definitions (`spawn_agents`, `spawn_agent_inline`).
+pub fn spawn_tool_definitions() -> Vec<FunctionTool> {
+    vec![
+        FunctionTool::new(
+            "spawn_agents",
+            "Start agents to do parts of the task. They run at the same time and return their final answers. Max 6 per call. To use a tool, call it directly, not through an agent.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "agents": {
+                        "type": "array",
+                        "maxItems": 6,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "agent_type": {"type": "string", "description": "An agent name, not a tool name."},
+                                "name": {"type": "string", "description": "A 1-2 word name for its part of the work. The user sees it."},
+                                "prompt": {"type": "string", "description": "The task for the agent."},
+                                "params": {"type": "object", "description": "The agent's params. Give every required field."}
+                            },
+                            "required": ["agent_type"]
+                        }
+                    }
+                },
+                "required": ["agents"]
+            }),
+        ),
+        FunctionTool::new(
+            "spawn_agent_inline",
+            "Spawn a single agent that runs within the current message history. \nThe spawned agent sees all previous messages and any messages it adds \nare preserved when control returns to you.\n\nYou should prefer to use the spawn_agents tool unless instructed otherwise. This tool is only for special cases.\n\nThis is useful for:\n- Delegating specific tasks while maintaining context\n- Having specialized agents process information inline\n- Managing message history (e.g., summarization)\nThe agent will run until it calls end_turn, then control returns to you. There is no tool result for this tool.\nExample:\n<spawn_agent_inline_params_example>\n{\n  \"agent_type\": \"file-picker\",\n  \"prompt\": \"Find files related to authentication\",\n  \"params\": {\n    \"paths\": [\n      \"src/auth.ts\",\n      \"src/user.ts\"\n    ]\n  }\n}\n</spawn_agent_inline_params_example>",
+            json!({
+                "type": "object",
+                "properties": {
+                    "agent_type": {"type": "string", "description": "Agent to spawn"},
+                    "prompt": {"type": "string", "description": "Prompt to send to the agent"},
+                    "params": {"type": "object", "description": "Parameters object for the agent (if any)"}
+                },
+                "required": ["agent_type"]
+            }),
+        ),
+    ]
+}
+
+/// The local, session, web, and spawn tool definitions together.
 pub fn all_tool_definitions() -> Vec<FunctionTool> {
     let mut tools = tool_definitions();
+    tools.extend(spawn_tool_definitions());
     tools.extend(session::session_tool_definitions());
     tools.extend(web::web_tool_definitions());
     tools
@@ -356,9 +402,41 @@ pub fn all_tool_definitions() -> Vec<FunctionTool> {
 /// skill tool description.
 pub fn all_tool_definitions_with_skills(skills: &crate::skills::SkillsMap) -> Vec<FunctionTool> {
     let mut tools = tool_definitions();
+    tools.extend(spawn_tool_definitions());
     tools.extend(session::session_tool_definitions());
     tools.extend(web::web_tool_definitions_with_skills(skills));
     tools
+}
+
+/// Build the tool list an agent sees (`getToolSet` in `tools/prompts.ts`):
+/// native tools in the agent's own order, then custom definitions, then agent
+/// tools. `suppress_commit_attribution` selects the no-attribution terminal
+/// command description.
+pub fn build_tool_set(
+    tool_names: &[String],
+    suppress_commit_attribution: bool,
+    skills: &crate::skills::SkillsMap,
+    additional: &[FunctionTool],
+    agent_tools: &[FunctionTool],
+) -> Vec<FunctionTool> {
+    let native = all_tool_definitions_with_skills(skills);
+    let mut tool_set: Vec<FunctionTool> = Vec::new();
+    for name in tool_names {
+        if let Some(tool) = native.iter().find(|tool| &tool.name == name) {
+            let mut tool = tool.clone();
+            if tool.name == "run_terminal_command" && suppress_commit_attribution {
+                tool.description = build_run_terminal_command_description(false);
+            }
+            tool_set.push(tool);
+        }
+    }
+    for tool in additional {
+        tool_set.push(tool.clone());
+    }
+    for tool in agent_tools {
+        tool_set.push(tool.clone());
+    }
+    tool_set
 }
 
 /// The local tool list.

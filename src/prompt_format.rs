@@ -1,7 +1,9 @@
 //! Prompt placeholder formatting and agent prompts, ported from
 //! `packages/agent-runtime/src/templates/{strings,prompts,types}.ts`.
 
-use serde_json::Value;
+use serde_json::{Value, json};
+
+use crate::agent_stream::FunctionTool;
 
 use crate::agent_registry::AgentTemplateRegistry;
 use crate::agent_state::AgentState;
@@ -212,6 +214,47 @@ pub fn get_agent_tool_name(agent_type: &str) -> String {
 }
 
 /// Agents offered to the model: only when the template has `spawn_agents`.
+/// Build an input schema for an agent tool with prompt and params as
+/// top-level fields, matching the spawn_agents schema.
+pub fn build_agent_tool_input_schema(agent_template: &AgentTemplate) -> Value {
+    let mut properties = serde_json::Map::new();
+    if let Some(prompt) = agent_template.input_schema_prompt() {
+        properties.insert("prompt".to_string(), prompt.clone());
+    }
+    if let Some(params) = agent_template.input_schema_params() {
+        properties.insert("params".to_string(), params.clone());
+    }
+    json!({"type": "object", "properties": Value::Object(properties)})
+}
+
+/// Build tool definitions for spawnable agents: the model can call an agent
+/// directly as a tool. Agent IDs stay hyphenated; tool names use underscores.
+pub fn build_agent_tool_set(
+    registry: &AgentTemplateRegistry,
+    spawnable_agents: &[String],
+) -> Vec<FunctionTool> {
+    let mut tools = Vec::new();
+    for agent_type in spawnable_agents {
+        let Ok(Some(agent_template)) = registry.get_agent_template(agent_type) else {
+            continue;
+        };
+        let tool_name = get_agent_tool_name(agent_type);
+        let description = match agent_template.spawner_prompt() {
+            Some(prompt) if !prompt.is_empty() => prompt.to_string(),
+            _ => {
+                let display_name = agent_template
+                    .display_name()
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(agent_type.as_str());
+                format!("Spawn the {display_name} agent")
+            }
+        };
+        let parameters = build_agent_tool_input_schema(&agent_template);
+        tools.push(FunctionTool::new(&tool_name, &description, parameters));
+    }
+    tools
+}
+
 pub fn model_spawnable_agents(agent_template: &AgentTemplate) -> Vec<String> {
     if agent_template
         .tool_names()
