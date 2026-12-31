@@ -43,6 +43,7 @@ pub mod normal_login;
 pub mod open_url;
 pub mod origin;
 pub mod parse_tool_calls_text;
+pub mod process_stream;
 pub mod prompt_agent_stream;
 pub mod prompt_format;
 pub mod project_file_tree;
