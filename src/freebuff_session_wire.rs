@@ -3,7 +3,7 @@
 //! Port of `callFreebuffSession` and `requestFreebuffSession` from
 //! `cli/src/utils/freebuff-session-api.ts`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -54,7 +54,7 @@ pub struct FreebuffSessionCallOptions {
     pub client_env: Option<String>,
     pub timezone_zone: Option<String>,
     pub timezone_platform: Option<String>,
-    pub timezone_env: HashMap<String, String>,
+    pub timezone_env: BTreeMap<String, String>,
     pub account_id: Option<String>,
 }
 
@@ -193,6 +193,14 @@ async fn request_freebuff_session(
     if let Some(env) = &opts.client_env {
         headers.insert(FREEBUFF_CLIENT_ENV_HEADER.to_string(), env.clone());
     }
+    let timezone_runtime = crate::freebucks_timezone::FreebucksTimeZoneRuntime {
+        zone: opts.timezone_zone.clone(),
+        platform: opts.timezone_platform.clone(),
+        env: opts.timezone_env.clone(),
+    };
+    headers.extend(crate::freebucks_timezone::freebucks_time_zone_headers(
+        &timezone_runtime,
+    ));
     if let Some(version) = &opts.client_version {
         headers.insert(FREEBUFF_CLIENT_VERSION_HEADER.to_string(), version.clone());
     }
