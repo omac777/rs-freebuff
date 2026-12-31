@@ -477,25 +477,8 @@ pub struct ApiStreamResponse {
     pub reader: Box<dyn Read>,
 }
 
-/// POST JSON and leave the response body unread so the caller can consume an
-/// SSE stream incrementally. Redirects are not followed. Sync compatibility
-/// wrapper: buffers the response body through the async client.
-pub fn api_stream_request<E: Fn(&str) -> Option<String>>(
-    url: &str,
-    body: &serde_json::Value,
-    token: &str,
-    user_agent: &str,
-    headers: &[(&str, &str)],
-    config: &ClientConfig,
-    get_env: &E,
-) -> Result<ApiStreamResponse, DownloadError> {
-    block_on(api_stream_request_async(
-        url, body, token, user_agent, headers, config, get_env,
-    ))
-}
-
 /// Async POST JSON for a streaming response. Returns the status and response.
-pub async fn api_stream_request_async<E: Fn(&str) -> Option<String>>(
+pub async fn api_stream_request<E: Fn(&str) -> Option<String>>(
     url: &str,
     body: &serde_json::Value,
     token: &str,

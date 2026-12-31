@@ -635,7 +635,7 @@ fn finish_result<F: FnMut(AgentStreamEvent) + ?Sized>(
 }
 
 /// Send one streaming chat-completions turn and return the assembled result.
-pub fn stream_turn<E, F>(
+pub async fn stream_turn<E, F>(
     config: &AgentStreamConfig,
     client: &ClientConfig,
     messages: &[Value],
@@ -666,6 +666,7 @@ where
         client,
         get_env,
     )
+    .await
     .map_err(|error| AgentStreamError::Transport(error.message))?;
     if !(200..300).contains(&response.status) {
         let reader = response.reader;
