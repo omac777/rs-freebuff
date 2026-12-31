@@ -27,6 +27,7 @@ pub mod origin;
 pub mod redirect;
 pub mod release;
 pub mod target;
+pub mod tools;
 pub mod update;
 pub mod version;
 pub mod web_url;

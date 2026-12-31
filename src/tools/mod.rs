@@ -1,0 +1,710 @@
+//! Local tool registry for the agent runtime: tool definitions, input repair,
+//! and execution. Mirrors `common/src/tools/params/` and the SDK handlers.
+
+pub mod code_search;
+pub mod edit;
+pub mod files;
+pub mod ignore;
+pub mod paths;
+pub mod terminal;
+pub mod text;
+
+use std::path::PathBuf;
+
+use serde_json::{Map, Value, json};
+
+use crate::agent_stream::FunctionTool;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolError {
+    pub message: String,
+}
+
+impl ToolError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ToolError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.message)
+    }
+}
+
+impl std::error::Error for ToolError {}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ToolOutputPart {
+    Json(Value),
+    Media { data: String, media_type: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolExecutor {
+    pub project_root: PathBuf,
+    pub windowed_file_reads: bool,
+}
+
+impl ToolExecutor {
+    pub fn new(project_root: impl Into<PathBuf>) -> Self {
+        Self {
+            project_root: project_root.into(),
+            windowed_file_reads: false,
+        }
+    }
+
+    pub fn with_windowed_file_reads(mut self, windowed: bool) -> Self {
+        self.windowed_file_reads = windowed;
+        self
+    }
+
+    /// Execute one tool call and return its JSON and media output parts.
+    /// Tool failures become `{"errorMessage": ...}` like the runtime.
+    pub fn execute(&self, name: &str, raw_input: &Value) -> Vec<ToolOutputPart> {
+        let input = repair_input(name, raw_input);
+        let result: Result<Vec<ToolOutputPart>, ToolError> = match name {
+            "read_files" => {
+                files::read_files(&self.project_root, &input, self.windowed_file_reads)
+            }
+            "list_directory" => list_directory_call(&self.project_root, &input),
+            "glob" => glob_call(&self.project_root, &input),
+            "write_file" => edit::write_file(&self.project_root, &input),
+            "str_replace" => edit::str_replace(&self.project_root, &input),
+            "apply_patch" => edit::apply_patch(&self.project_root, &input),
+            "run_terminal_command" => terminal::run_terminal_command(&self.project_root, &input),
+            "run_file_change_hooks" => Ok(terminal::run_file_change_hooks(&input)),
+            "code_search" => code_search::code_search(&self.project_root, &input),
+            _ => Err(ToolError::new(format!("Unknown tool: {name}"))),
+        };
+        match result {
+            Ok(parts) => parts,
+            Err(error) => vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))],
+        }
+    }
+}
+
+fn json_part(value: Value) -> Result<Vec<ToolOutputPart>, ToolError> {
+    Ok(vec![ToolOutputPart::Json(value)])
+}
+
+fn list_directory_call(
+    project_root: &std::path::Path,
+    input: &Value,
+) -> Result<Vec<ToolOutputPart>, ToolError> {
+    let Some(path) = input.get("path").and_then(Value::as_str) else {
+        return Err(ToolError::new(
+            "Invalid input for list_directory: path must be a string.",
+        ));
+    };
+    json_part(files::list_directory(project_root, path))
+}
+
+fn glob_call(
+    project_root: &std::path::Path,
+    input: &Value,
+) -> Result<Vec<ToolOutputPart>, ToolError> {
+    let pattern = input
+        .get("pattern")
+        .and_then(Value::as_str)
+        .filter(|pattern| !pattern.is_empty())
+        .ok_or_else(|| ToolError::new("Pattern cannot be empty"))?;
+    let cwd = match input.get("cwd") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(cwd)) => Some(cwd.as_str()),
+        Some(_) => return Err(ToolError::new("Invalid cwd: must be a string.")),
+    };
+    let max_results = match input.get("max_results") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_u64() {
+            Some(result) if result >= 1 => Some(result as usize),
+            _ => {
+                return Err(ToolError::new(
+                    "Invalid max_results: must be a positive integer.",
+                ));
+            }
+        },
+    };
+    json_part(files::glob(project_root, pattern, cwd, max_results))
+}
+
+// ------------------------------------------------------------- trimmed writes
+
+pub const READ_FILES_DESCRIPTION: &str = "Read text files and images (PNG, JPEG, GIF, WebP). Read many files in one call. A text file stops after 2,000 lines. For a big file, find the lines with code_search, then read a range of a few hundred lines.";
+pub const LIST_DIRECTORY_DESCRIPTION: &str = "List the files and folders in a folder.";
+pub const GLOB_DESCRIPTION: &str = "Find files by name pattern. Returns paths, newest first.";
+pub const WRITE_FILE_DESCRIPTION: &str =
+    "Create a file, or replace all of its content. To delete or rename a file, use the terminal.";
+pub const STR_REPLACE_DESCRIPTION: &str =
+    "Edit a file by replacing exact text. Put all edits to one file in one call.";
+pub const APPLY_PATCH_DESCRIPTION: &str = "Change one file with a Codex-style patch.\n- create_file: path and diff, every line starts with +.\n- update_file: path and a unified diff with @@ hunks.\n- delete_file: path only.";
+pub const RUN_FILE_CHANGE_HOOKS_DESCRIPTION: &str =
+    "Run the project's checks (tests, lint, typecheck) that match the files you changed.";
+pub const CODE_SEARCH_DESCRIPTION: &str = "Search file contents and names with ripgrep. Skips binary, hidden and gitignored files, and never searches .env files. Use a narrow pattern, e.g. \"function handleAuth\", not \"handleAuth\".\nResults have line numbers.";
+
+const GIT_COMMIT_ATTRIBUTION_STEP: &str = "4. End the message with this footer, unless the user or an instruction file says no AI attribution:\n   🤖 Generated with Freebuff\n   Co-Authored-By: Freebuff <noreply@freebuff.com>";
+const GIT_COMMIT_PLAIN_STEP: &str = "4. Add no footer, trailer or co-author line.";
+const GIT_COMMIT_GUIDE_HEAD: &str = "\nGit commits (only when the user asks):\n1. Run git diff and git log, to see the changes and the message style.\n2. Stage only the files of this change.\n3. Write 1 or 2 sentences that say why.\n";
+const GIT_COMMIT_GUIDE_TAIL: &str = "\n5. Use a HEREDOC for the message. Do not push unless the user asked. Do not make an empty commit. Do not use interactive flags (-i).";
+
+pub fn build_git_commit_guide_prompt(attribution: bool) -> String {
+    format!(
+        "{GIT_COMMIT_GUIDE_HEAD}{}{GIT_COMMIT_GUIDE_TAIL}",
+        if attribution {
+            GIT_COMMIT_ATTRIBUTION_STEP
+        } else {
+            GIT_COMMIT_PLAIN_STEP
+        }
+    )
+}
+
+pub fn build_run_terminal_command_description(attribution: bool) -> String {
+    let body = format!(
+        "Run a bash command.\n- The user's request lets you do the normal steps for it: run scripts, install packages, build, test, start servers. Do not ask again for these.\n- Ask first before you push, deploy, publish, change production data, delete data you did not make, or change system settings.\n- If a tool refuses an action, do not try to go around it.\n- Use the file edit tools to change source files.\n- Check the exit code and the result before you say that it worked.\n{}",
+        build_git_commit_guide_prompt(attribution)
+    );
+    body.trim().to_string()
+}
+
+/// The full tool list for a default agent.
+pub fn tool_definitions() -> Vec<FunctionTool> {
+    vec![
+        FunctionTool::new(
+            "read_files",
+            READ_FILES_DESCRIPTION,
+            json!({
+                "type": "object",
+                "properties": {
+                    "paths": {
+                        "type": "array",
+                        "description": "Each entry is a path, or {path, offset, limit} for a line range.",
+                        "items": {
+                            "anyOf": [
+                                {"type": "string", "minLength": 1, "description": "Path from the project root."},
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "path": {"type": "string", "minLength": 1, "description": "Path from the project root."},
+                                        "offset": {"type": "integer", "minimum": 1, "description": "First line, from 1."},
+                                        "limit": {"type": "integer", "minimum": 1, "description": "Max lines. Default 2,000."}
+                                    },
+                                    "required": ["path"]
+                                }
+                            ]
+                        }
+                    }
+                },
+                "required": ["paths"]
+            }),
+        ),
+        FunctionTool::new(
+            "list_directory",
+            LIST_DIRECTORY_DESCRIPTION,
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Path from the project root."}
+                },
+                "required": ["path"]
+            }),
+        ),
+        FunctionTool::new(
+            "glob",
+            GLOB_DESCRIPTION,
+            json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "minLength": 1, "description": "e.g. *.js or src/glob/*.ts"},
+                    "cwd": {"type": "string", "description": "Directory to search, from the project root."},
+                    "max_results": {"type": "integer", "minimum": 1, "description": "Max paths to return."}
+                },
+                "required": ["pattern"]
+            }),
+        ),
+        FunctionTool::new(
+            "code_search",
+            CODE_SEARCH_DESCRIPTION,
+            json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "minLength": 1, "description": "Rust regex. Escape { and }."},
+                    "flags": {"type": "string", "description": "ripgrep flags, e.g. \"-i\", \"-g *.ts\", \"-g !*.test.ts\", \"-C 2\", \"-l\", \"-F\"."},
+                    "cwd": {"type": "string", "description": "Directory to search, from the project root. Default: the whole project."},
+                    "maxResults": {"type": "integer", "minimum": 1, "default": 15, "description": "Max results per file. Default 15. Max 250 in total."}
+                },
+                "required": ["pattern"]
+            }),
+        ),
+        FunctionTool::new(
+            "write_file",
+            WRITE_FILE_DESCRIPTION,
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "minLength": 1, "description": "Path from the project root."},
+                    "instructions": {"type": "string", "description": "One sentence: what the change does."},
+                    "content": {"type": "string", "description": "The full file content."}
+                },
+                "required": ["path", "content"]
+            }),
+        ),
+        FunctionTool::new(
+            "str_replace",
+            STR_REPLACE_DESCRIPTION,
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "minLength": 1, "description": "File to edit."},
+                    "replacements": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "oldString": {"type": "string", "minLength": 1, "description": "Exact text to replace, with its whitespace."},
+                                "newString": {"type": "string", "description": "New text. Empty deletes."},
+                                "allowMultiple": {"type": "boolean", "default": false, "description": "Replace every match."}
+                            },
+                            "required": ["oldString", "newString"]
+                        }
+                    }
+                },
+                "required": ["path", "replacements"]
+            }),
+        ),
+        FunctionTool::new(
+            "apply_patch",
+            APPLY_PATCH_DESCRIPTION,
+            json!({
+                "type": "object",
+                "properties": {
+                    "operation": {
+                        "anyOf": [
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "type": {"const": "create_file"},
+                                    "path": {"type": "string", "minLength": 1},
+                                    "diff": {"type": "string", "minLength": 1}
+                                },
+                                "required": ["type", "path", "diff"]
+                            },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "type": {"const": "update_file"},
+                                    "path": {"type": "string", "minLength": 1},
+                                    "diff": {"type": "string", "minLength": 1}
+                                },
+                                "required": ["type", "path", "diff"]
+                            },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "type": {"const": "delete_file"},
+                                    "path": {"type": "string", "minLength": 1}
+                                },
+                                "required": ["type", "path"]
+                            }
+                        ]
+                    }
+                },
+                "required": ["operation"]
+            }),
+        ),
+        FunctionTool::new(
+            "run_terminal_command",
+            &build_run_terminal_command_description(true),
+            json!({
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "minLength": 1, "description": "Bash command. Use bash syntax on Windows too (rm, mv, /dev/null). Never use > nul."},
+                    "process_type": {"type": "string", "enum": ["SYNC", "BACKGROUND"], "default": "SYNC", "description": "SYNC waits for the output. BACKGROUND starts the command and returns at once."},
+                    "cwd": {"type": "string", "description": "Directory to run in. Default: the project root."},
+                    "timeout_seconds": {"type": "number", "default": 30, "description": "Seconds to wait. Default 30. Leave it out for most commands. Max 600. -1 waits with no limit. Not used for BACKGROUND."}
+                },
+                "required": ["command"]
+            }),
+        ),
+        FunctionTool::new(
+            "run_file_change_hooks",
+            RUN_FILE_CHANGE_HOOKS_DESCRIPTION,
+            json!({
+                "type": "object",
+                "properties": {
+                    "files": {"type": "array", "items": {"type": "string"}, "description": "The files you changed."}
+                },
+                "required": ["files"]
+            }),
+        ),
+    ]
+}
+
+// ---------------------------------------------------------------- input repair
+
+fn coerce_to_array(value: &Value) -> Value {
+    match value {
+        Value::Array(_) => value.clone(),
+        Value::String(text) => {
+            if let Ok(parsed) = serde_json::from_str::<Value>(text.trim())
+                && parsed.is_array()
+            {
+                return parsed;
+            }
+            Value::Array(vec![value.clone()])
+        }
+        Value::Null => value.clone(),
+        other => Value::Array(vec![other.clone()]),
+    }
+}
+
+fn coerce_to_object(value: &Value) -> Value {
+    match value {
+        Value::String(text) => match serde_json::from_str::<Value>(text.trim()) {
+            Ok(parsed @ Value::Object(_)) => parsed,
+            _ => value.clone(),
+        },
+        other => other.clone(),
+    }
+}
+
+fn normalize_replacement_aliases(value: &Value) -> Value {
+    let Some(object) = value.as_object() else {
+        return value.clone();
+    };
+    let mut replacement = object.clone();
+    for (target, aliases) in [
+        ("oldString", &["old", "old_str", "old_string"][..]),
+        (
+            "newString",
+            &["new", "new_str", "new_string", "replacement"][..],
+        ),
+    ] {
+        if replacement.contains_key(target) {
+            continue;
+        }
+        if let Some(alias) = aliases
+            .iter()
+            .find(|alias| replacement.get(**alias).is_some_and(Value::is_string))
+        {
+            let value = replacement.get(*alias).cloned().unwrap_or(Value::Null);
+            replacement.insert(target.to_string(), value);
+        }
+    }
+    Value::Object(replacement)
+}
+
+fn repair_read_files(input: &Value) -> Value {
+    let Some(object) = input.as_object() else {
+        return input.clone();
+    };
+    let mut repaired = object.clone();
+    let Some(paths) = object.get("paths") else {
+        return Value::Object(repaired);
+    };
+    let mut entries: Vec<Value> = match coerce_to_array(paths) {
+        Value::Array(array) => array,
+        other => vec![other],
+    };
+    let mut out: Vec<Value> = Vec::new();
+    for entry in entries.drain(..) {
+        let previous_is_path = out.last().is_some_and(Value::is_string);
+        if let Value::Object(window) = &entry
+            && !window.contains_key("path")
+            && previous_is_path
+        {
+            let previous = out.pop().unwrap_or(Value::Null);
+            let path = previous.as_str().unwrap_or("").to_string();
+            let mut joined = Map::new();
+            joined.insert("path".to_string(), Value::String(path));
+            for (key, value) in window {
+                joined.insert(key.clone(), value.clone());
+            }
+            out.push(Value::Object(joined));
+        } else {
+            out.push(entry);
+        }
+    }
+    let out: Vec<Value> = out
+        .into_iter()
+        .map(|entry| {
+            let Value::Object(mut window) = entry else {
+                return entry;
+            };
+            if window.get("offset").and_then(Value::as_i64) == Some(0) {
+                window.remove("offset");
+            }
+            if window.get("limit").and_then(Value::as_i64) == Some(0) {
+                window.remove("limit");
+            }
+            Value::Object(window)
+        })
+        .collect();
+    repaired.insert("paths".to_string(), Value::Array(out));
+    Value::Object(repaired)
+}
+
+fn repair_code_search(input: &Value) -> Value {
+    let Some(object) = input.as_object() else {
+        return input.clone();
+    };
+    let mut repaired = object.clone();
+    if repaired.get("flags").is_some_and(Value::is_number) {
+        repaired.remove("flags");
+    }
+    Value::Object(repaired)
+}
+
+fn repair_write_file(input: &Value) -> Value {
+    let Some(object) = input.as_object() else {
+        return input.clone();
+    };
+    let mut repaired = object.clone();
+    if !repaired.contains_key("content") {
+        let alias = repaired
+            .get("contents")
+            .or_else(|| repaired.get("_content"))
+            .filter(|value| value.is_string())
+            .cloned();
+        if let Some(alias) = alias {
+            repaired.insert("content".to_string(), alias);
+        }
+    }
+    Value::Object(repaired)
+}
+
+fn repair_str_replace(input: &Value) -> Value {
+    if input.as_object().is_none() {
+        return input.clone();
+    }
+    let mut edit = normalize_replacement_aliases(input);
+    let Some(edit_object) = edit.as_object_mut() else {
+        return input.clone();
+    };
+    if !edit_object.contains_key("replacements") {
+        let alias = edit_object
+            .get("replacement")
+            .or_else(|| edit_object.get("replaces"))
+            .cloned();
+        let replacement_array = match alias {
+            Some(Value::Array(_)) => alias,
+            Some(Value::String(text)) => serde_json::from_str::<Value>(text.trim())
+                .ok()
+                .filter(Value::is_array),
+            _ => None,
+        };
+        if let Some(replacements) = replacement_array {
+            edit_object.remove("replacement");
+            edit_object.remove("replaces");
+            edit_object.insert("replacements".to_string(), replacements);
+        }
+    }
+    if !edit_object.contains_key("replacements")
+        && edit_object.get("oldString").is_some_and(Value::is_string)
+    {
+        let old_string = edit_object
+            .get("oldString")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let new_string = edit_object
+            .get("newString")
+            .cloned()
+            .unwrap_or(Value::String(String::new()));
+        let allow_multiple = edit_object
+            .get("allowMultiple")
+            .cloned()
+            .unwrap_or(Value::Bool(false));
+        edit_object.remove("oldString");
+        edit_object.remove("newString");
+        edit_object.remove("allowMultiple");
+        edit_object.insert(
+            "replacements".to_string(),
+            Value::Array(vec![json!({
+                "oldString": old_string,
+                "newString": new_string,
+                "allowMultiple": allow_multiple,
+            })]),
+        );
+    }
+    if let Some(replacements) = edit_object.get("replacements").cloned() {
+        let coerced = coerce_to_array(&replacements);
+        if let Value::Array(items) = coerced {
+            let items = items
+                .into_iter()
+                .map(|item| normalize_replacement_aliases(&item))
+                .collect();
+            edit_object.insert("replacements".to_string(), Value::Array(items));
+        }
+    }
+    edit
+}
+
+fn repair_run_terminal_command(input: &Value) -> Value {
+    let Some(object) = input.as_object() else {
+        return input.clone();
+    };
+    let mut repaired = object.clone();
+    if !repaired.contains_key("command")
+        && let Some(Value::String(cmd)) = repaired.get("cmd").cloned()
+    {
+        repaired.insert("command".to_string(), Value::String(cmd));
+    }
+    if let Some(Value::String(raw_type)) = repaired.get("process_type").cloned() {
+        let first = raw_type.split_whitespace().next().unwrap_or("").to_uppercase();
+        let normalized = match first.as_str() {
+            "SYN" | "SYNCHRONOUS" | "BLOCKING" => "SYNC",
+            other => other,
+        };
+        repaired.insert(
+            "process_type".to_string(),
+            Value::String(normalized.to_string()),
+        );
+    }
+    Value::Object(repaired)
+}
+
+fn repair_apply_patch(input: &Value) -> Value {
+    let Some(object) = input.as_object() else {
+        return input.clone();
+    };
+    let mut repaired = object.clone();
+    if let Some(operation) = repaired.get("operation").cloned() {
+        repaired.insert("operation".to_string(), coerce_to_object(&operation));
+    }
+    Value::Object(repaired)
+}
+
+/// Apply the model-mistake repairs each tool's schema performs before
+/// validation, matching `common/src/tools/params/tool/*`.
+pub fn repair_input(name: &str, input: &Value) -> Value {
+    match name {
+        "read_files" => repair_read_files(input),
+        "code_search" => repair_code_search(input),
+        "write_file" => repair_write_file(input),
+        "str_replace" => repair_str_replace(input),
+        "run_terminal_command" => repair_run_terminal_command(input),
+        "apply_patch" => repair_apply_patch(input),
+        _ => input.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn definitions_cover_the_local_tools_with_schemas() {
+        let tools = tool_definitions();
+        let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+        for expected in [
+            "read_files",
+            "list_directory",
+            "glob",
+            "code_search",
+            "write_file",
+            "str_replace",
+            "apply_patch",
+            "run_terminal_command",
+            "run_file_change_hooks",
+        ] {
+            assert!(names.contains(&expected), "missing {expected}");
+        }
+        let read = tools.iter().find(|tool| tool.name == "read_files").unwrap();
+        assert_eq!(read.parameters["required"][0], "paths");
+        let terminal = tools
+            .iter()
+            .find(|tool| tool.name == "run_terminal_command")
+            .unwrap();
+        assert!(terminal.description.contains("Git commits (only when the user asks)"));
+        assert!(terminal.description.contains("Co-Authored-By: Freebuff <noreply@freebuff.com>"));
+        let plain = build_run_terminal_command_description(false);
+        assert!(!plain.contains("Co-Authored-By"));
+        assert!(plain.contains("Add no footer, trailer or co-author line."));
+    }
+
+    #[test]
+    fn read_files_repair_coerces_paths_and_joins_windows() {
+        let repaired = repair_input(
+            "read_files",
+            &json!({"paths": "a.rs", "bad": true}),
+        );
+        assert_eq!(repaired["paths"], json!(["a.rs"]));
+        let repaired = repair_input(
+            "read_files",
+            &json!({"paths": ["a.rs", {"offset": 10, "limit": 5}, {"path": "b.rs", "offset": 0}]}),
+        );
+        assert_eq!(repaired["paths"][0]["path"], "a.rs");
+        assert_eq!(repaired["paths"][0]["offset"], 10);
+        assert_eq!(repaired["paths"][1]["path"], "b.rs");
+        assert!(repaired["paths"][1].get("offset").is_none());
+    }
+
+    #[test]
+    fn str_replace_repair_lifts_single_edit_and_aliases() {
+        let repaired = repair_input(
+            "str_replace",
+            &json!({"path": "a.rs", "old_string": "x", "new": "y"}),
+        );
+        assert_eq!(repaired["replacements"][0]["oldString"], "x");
+        assert_eq!(repaired["replacements"][0]["newString"], "y");
+        let repaired = repair_input(
+            "str_replace",
+            &json!({"path": "a.rs", "replacement": "[{\"old\": \"a\", \"replacement\": \"b\"}]"}),
+        );
+        assert_eq!(repaired["replacements"][0]["oldString"], "a");
+        assert_eq!(repaired["replacements"][0]["newString"], "b");
+        let repaired = repair_input(
+            "str_replace",
+            &json!({"path": "a.rs", "replacements": {"old": "a", "new": "b"}}),
+        );
+        assert!(repaired["replacements"].is_array());
+        assert_eq!(repaired["replacements"][0]["new"], "b");
+    }
+
+    #[test]
+    fn other_repairs_fix_common_slips() {
+        let repaired = repair_input("write_file", &json!({"path": "a", "contents": "hi"}));
+        assert_eq!(repaired["content"], "hi");
+        let repaired = repair_input("code_search", &json!({"pattern": "x", "flags": 3}));
+        assert!(repaired.get("flags").is_none());
+        let repaired = repair_input(
+            "run_terminal_command",
+            &json!({"cmd": "ls", "process_type": "background\n"}),
+        );
+        assert_eq!(repaired["command"], "ls");
+        assert_eq!(repaired["process_type"], "BACKGROUND");
+        let repaired = repair_input(
+            "run_terminal_command",
+            &json!({"command": "ls", "process_type": "synchronous"}),
+        );
+        assert_eq!(repaired["process_type"], "SYNC");
+        let repaired = repair_input(
+            "apply_patch",
+            &json!({"operation": "{\"type\": \"delete_file\", \"path\": \"a\"}"}),
+        );
+        assert_eq!(repaired["operation"]["type"], "delete_file");
+    }
+
+    #[test]
+    fn execute_dispatches_and_wraps_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "freebuff-tools-dispatch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let executor = ToolExecutor::new(&dir);
+        let parts = executor.execute("read_files", &json!({"paths": "missing.txt"}));
+        let ToolOutputPart::Json(value) = &parts[0] else { panic!() };
+        assert_eq!(value[0]["content"], "[FILE_DOES_NOT_EXIST]");
+        let parts = executor.execute("nope", &json!({}));
+        let ToolOutputPart::Json(value) = &parts[0] else { panic!() };
+        assert!(value["errorMessage"].as_str().unwrap().contains("Unknown tool: nope"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
