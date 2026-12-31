@@ -417,21 +417,6 @@ pub async fn web_api_post_async(
     Ok((status, text))
 }
 
-/// POST a JSON body to the Codebuff web API. Sends both auth headers and
-/// never follows redirects, matching `/api/v1/*` calls.
-pub fn web_api_post(
-    url: &str,
-    body: &serde_json::Value,
-    api_key: &str,
-    timeout: Duration,
-    user_agent: &str,
-    get_env: &dyn Fn(&str) -> Option<String>,
-) -> Result<(u16, String), DownloadError> {
-    block_on(web_api_post_async(
-        url, body, api_key, timeout, user_agent, get_env,
-    ))
-}
-
 /// One streaming API response: status plus an unbuffered body reader.
 pub struct ApiStreamResponse {
     pub status: u16,

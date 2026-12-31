@@ -2,6 +2,7 @@
 //! (`loop_agent_steps`). The host supplies the model runner, tool executor,
 //! compaction and programmatic hooks.
 
+use async_trait::async_trait;
 use std::collections::BTreeMap;
 
 use serde_json::Value;
@@ -38,8 +39,9 @@ pub struct LoopMainPromptRunner<'a> {
     pub project_profile_hooks: (bool, bool),
 }
 
+#[async_trait(?Send)]
 impl MainPromptLoop for LoopMainPromptRunner<'_> {
-    fn run(
+    async fn run(
         &mut self,
         request: MainPromptLoopRequest,
         on_response_chunk: &mut dyn FnMut(Value),
@@ -88,7 +90,8 @@ impl MainPromptLoop for LoopMainPromptRunner<'_> {
             root_only_spawning: self.root_only_spawning,
             context_budget: self.context_budget,
             on_response_chunk,
-        });
+        })
+        .await;
         let outcome = result.map_err(MainPromptError::new)?;
         Ok(MainPromptLoopOutcome {
             agent_state: outcome.agent_state,
@@ -139,8 +142,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn call_main_prompt_runs_the_real_loop() {
+    #[tokio::test]
+    async fn call_main_prompt_runs_the_real_loop() {
         let temp = std::env::temp_dir().join("freebuff-main-prompt-runner-test");
         let executor = ToolExecutor::new(&temp);
         let web = WebToolContext::disabled();
@@ -197,6 +200,7 @@ mod tests {
                 send_action: &mut send,
                 runner: &mut runner,
             })
+            .await
         };
         assert_eq!(result.output["type"], "lastMessage");
         assert_eq!(result.session_state.main_agent_state.steps_remaining, Some(2));

@@ -1,12 +1,11 @@
 //! Client for the Codebuff web API routes, ported from
 //! `packages/agent-runtime/src/llm-api/codebuff-web-api.ts`.
 
-use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
-use crate::download::web_api_post;
+use crate::download::web_api_post_async;
 
 const FETCH_TIMEOUT_MS: u64 = 30_000;
 const MAX_RETRIES: u32 = 3;
@@ -136,7 +135,7 @@ fn number_field(value: &Value, key: &str) -> Option<f64> {
     value.get(key).and_then(Value::as_f64)
 }
 
-fn call_codebuff_v1(
+async fn call_codebuff_v1(
     env: &WebApiEnv,
     endpoint: RequestName,
     payload: &Value,
@@ -158,21 +157,22 @@ fn call_codebuff_v1(
     let mut last_error: Option<String> = None;
 
     for attempt in 1..=max_attempts {
-        let result = web_api_post(
+        let result = web_api_post_async(
             &url,
             payload,
             &api_key,
             Duration::from_millis(timeout_ms),
             &env.user_agent,
             &*env.get_env,
-        );
+        )
+        .await;
         let (status, text) = match result {
             Ok(response) => response,
             Err(error) => {
                 last_error = Some(error.message);
                 if attempt < max_attempts {
                     let delay = RETRY_BASE_DELAY_MS * 2u64.pow(attempt - 1);
-                    thread::sleep(Duration::from_millis(delay));
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
                     continue;
                 }
                 break;
@@ -194,7 +194,7 @@ fn call_codebuff_v1(
                 });
             if RETRYABLE_STATUS_CODES.contains(&status) && attempt < max_attempts {
                 let delay = RETRY_BASE_DELAY_MS * 2u64.pow(attempt - 1);
-                thread::sleep(Duration::from_millis(delay));
+                tokio::time::sleep(Duration::from_millis(delay)).await;
                 last_error = Some(error);
                 continue;
             }
@@ -235,7 +235,7 @@ pub struct WebSearchParams {
     pub repo_url: Option<String>,
 }
 
-pub fn call_web_search_api(env: &WebApiEnv, params: &WebSearchParams) -> WebSearchResponse {
+pub async fn call_web_search_api(env: &WebApiEnv, params: &WebSearchParams) -> WebSearchResponse {
     let mut payload = Map::new();
     payload.insert("query".to_string(), json!(params.query));
     if let Some(search_queries) = &params.search_queries {
@@ -258,7 +258,8 @@ pub fn call_web_search_api(env: &WebApiEnv, params: &WebSearchParams) -> WebSear
         RequestName::WebSearch,
         &Value::Object(payload),
         FETCH_TIMEOUT_MS,
-    );
+    )
+    .await;
     if let Some(error) = res.error {
         return WebSearchResponse {
             error: Some(error),
@@ -299,7 +300,7 @@ pub struct DocsSearchParams {
     pub repo_url: Option<String>,
 }
 
-pub fn call_docs_search_api(env: &WebApiEnv, params: &DocsSearchParams) -> DocsSearchResponse {
+pub async fn call_docs_search_api(env: &WebApiEnv, params: &DocsSearchParams) -> DocsSearchResponse {
     let mut payload = Map::new();
     payload.insert("libraryTitle".to_string(), json!(params.library_title));
     if let Some(topic) = &params.topic {
@@ -316,7 +317,8 @@ pub fn call_docs_search_api(env: &WebApiEnv, params: &DocsSearchParams) -> DocsS
         RequestName::DocsSearch,
         &Value::Object(payload),
         FETCH_TIMEOUT_MS,
-    );
+    )
+    .await;
     if let Some(error) = res.error {
         return DocsSearchResponse {
             error: Some(error),
@@ -353,8 +355,8 @@ pub struct GravityIndexResponse {
     pub credits_used: Option<f64>,
 }
 
-pub fn call_gravity_index_api(env: &WebApiEnv, input: &Value) -> GravityIndexResponse {
-    let res = call_codebuff_v1(env, RequestName::GravityIndex, input, FETCH_TIMEOUT_MS);
+pub async fn call_gravity_index_api(env: &WebApiEnv, input: &Value) -> GravityIndexResponse {
+    let res = call_codebuff_v1(env, RequestName::GravityIndex, input, FETCH_TIMEOUT_MS).await;
     if let Some(error) = res.error {
         return GravityIndexResponse {
             error: Some(error),
@@ -396,7 +398,7 @@ fn valid_image(json: &Value) -> Option<Value> {
 
 /// Call the image route and keep waiting on one job until it finishes.
 /// Never resubmit the prompt: each new job is a new charge.
-pub fn call_generate_image_api(env: &WebApiEnv, params: &GenerateImageParams) -> Value {
+pub async fn call_generate_image_api(env: &WebApiEnv, params: &GenerateImageParams) -> Value {
     let give_up_at = Instant::now() + Duration::from_millis(GENERATE_IMAGE_MAX_WAIT_MS);
     let mut payload = Map::new();
     payload.insert("prompt".to_string(), json!(params.prompt));
@@ -412,7 +414,8 @@ pub fn call_generate_image_api(env: &WebApiEnv, params: &GenerateImageParams) ->
             RequestName::GenerateImage,
             &Value::Object(payload.clone()),
             GENERATE_IMAGE_CLIENT_TIMEOUT_MS,
-        );
+        )
+        .await;
         if let Some(error) = res.error {
             return json!({"errorMessage": error});
         }
@@ -444,8 +447,8 @@ mod tests {
         WebApiEnv::new(|_| None, None, None)
     }
 
-    #[test]
-    fn missing_credentials_returns_an_error() {
+    #[tokio::test]
+    async fn missing_credentials_returns_an_error() {
         let env = env_without_credentials();
         let search = call_web_search_api(
             &env,
@@ -457,7 +460,8 @@ mod tests {
                 session_id: None,
                 repo_url: None,
             },
-        );
+        )
+        .await;
         assert_eq!(search.error.as_deref(), Some("Missing Codebuff base URL or API key"));
         let image = call_generate_image_api(
             &env,
@@ -466,7 +470,8 @@ mod tests {
                 aspect_ratio: None,
                 image_url: None,
             },
-        );
+        )
+        .await;
         assert_eq!(image["errorMessage"], "Missing Codebuff base URL or API key");
     }
 

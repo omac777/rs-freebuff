@@ -280,7 +280,7 @@ fn user_prompt_tags(prompt_is_continuation: bool) -> Vec<&'static str> {
 }
 
 /// Run the agent loop until the turn ends or every step is spent.
-pub fn loop_agent_steps(
+pub async fn loop_agent_steps(
     params: LoopAgentStepsParams<'_>,
 ) -> Result<LoopAgentStepsResult, String> {
     let LoopAgentStepsParams {
@@ -779,6 +779,7 @@ pub fn loop_agent_steps(
                 context_budget,
                 on_response_chunk: &mut chunk_writer,
             })
+            .await
         };
 
         let step = match step_result {
@@ -1001,7 +1002,7 @@ mod tests {
         }]
     }
 
-    fn run_loop(
+    async fn run_loop(
         turns: Vec<Vec<StreamChunk>>,
         template: Value,
     ) -> (LoopAgentStepsResult, Vec<Value>, Vec<AgentState>) {
@@ -1060,13 +1061,14 @@ mod tests {
                 context_budget: None,
                 on_response_chunk: &mut write,
             })
+            .await
             .unwrap()
         };
         (result, events, ledger.states)
     }
 
-    #[test]
-    fn single_text_turn_completes_with_last_message_output() {
+    #[tokio::test]
+    async fn single_text_turn_completes_with_last_message_output() {
         let (result, _events, _) = run_loop(
             vec![text_turn("Hello there")],
             json!({
@@ -1077,7 +1079,8 @@ mod tests {
                 "instructionsPrompt": "Do the task",
                 "outputMode": "last_message",
             }),
-        );
+        )
+        .await;
         assert_eq!(result.output["type"], "lastMessage");
         let state = &result.agent_state;
         assert_eq!(state.run_id.as_deref(), Some("run-1"));
@@ -1099,8 +1102,8 @@ mod tests {
         assert!(assistant_texts.iter().any(|text| text == "Hello there"));
     }
 
-    #[test]
-    fn tool_step_continues_until_final_text() {
+    #[tokio::test]
+    async fn tool_step_continues_until_final_text() {
         use crate::stream_chunk::ToolCallChunk;
         let first_turn = vec![StreamChunk::ToolCall(ToolCallChunk {
             tool_call_id: "c1".to_string(),
@@ -1116,7 +1119,8 @@ mod tests {
                 "toolNames": ["read_files"],
                 "outputMode": "last_message",
             }),
-        );
+        )
+        .await;
         assert_eq!(result.output["type"], "lastMessage");
         assert_eq!(result.agent_state.steps_remaining, Some(3));
         let has_tool = result
@@ -1127,8 +1131,8 @@ mod tests {
         assert!(has_tool);
     }
 
-    #[test]
-    fn missing_template_is_an_error() {
+    #[tokio::test]
+    async fn missing_template_is_an_error() {
         let temp = std::env::temp_dir().join("freebuff-loop-agent-steps-test-2");
         let executor = ToolExecutor::new(&temp);
         let web = WebToolContext::disabled();
@@ -1170,7 +1174,8 @@ mod tests {
             root_only_spawning: false,
             context_budget: None,
             on_response_chunk: &mut |_| {},
-        });
+        })
+        .await;
         assert_eq!(result.unwrap_err(), "Agent template not found for type: missing");
     }
 }

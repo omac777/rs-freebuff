@@ -215,7 +215,7 @@ pub struct ExecuteToolCallRequest<'a> {
 }
 
 /// Parse, gate, run, and bound one native tool call. Events go to `on_event`.
-pub fn execute_tool_call(
+pub async fn execute_tool_call(
     executor: &ToolExecutor,
     state: &mut AgentState,
     web: &WebToolContext,
@@ -359,13 +359,15 @@ pub fn execute_tool_call(
         input: effective_input,
     };
 
-    let parts = executor.execute_with_context(
-        state,
-        tool_name,
-        &final_call.input,
-        request.agent_tool_names,
-        web,
-    );
+    let parts = executor
+        .execute_with_context(
+            state,
+            tool_name,
+            &final_call.input,
+            request.agent_tool_names,
+            web,
+        )
+        .await;
     on_event(ToolEvent::ToolResult {
         tool_call_id: tool_call_id.clone(),
         tool_name: tool_name.to_string(),
@@ -509,8 +511,8 @@ mod tests {
         assert!(summary.contains("set \"newString\": \"\""));
     }
 
-    #[test]
-    fn execution_refuses_tools_the_agent_does_not_have() {
+    #[tokio::test]
+    async fn execution_refuses_tools_the_agent_does_not_have() {
         let executor = executor_with_agents();
         let mut state = AgentState::new("agent-1");
         let web = WebToolContext::disabled();
@@ -530,7 +532,8 @@ mod tests {
                 context_budget: None,
             },
             &mut |event| events.push(event),
-        );
+        )
+        .await;
         assert!(outcome.tool_call.is_none());
         assert!(events.iter().any(|event| matches!(event, ToolEvent::Error(message) if message.contains("not currently available"))));
     }

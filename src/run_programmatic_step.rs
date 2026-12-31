@@ -305,7 +305,7 @@ fn emit_chunk(
     value
 }
 
-fn execute_single_tool_call(
+async fn execute_single_tool_call(
     tool_name: &str,
     input: &Value,
     include_tool_call: bool,
@@ -344,7 +344,8 @@ fn execute_single_tool_call(
             context_budget: context.context_budget,
         },
         &mut |event| events.push(event),
-    );
+    )
+    .await;
     for event in events {
         let _ = emit_chunk(
             context.on_response_chunk,
@@ -360,7 +361,7 @@ fn execute_single_tool_call(
     Ok(outcome.tool_result.map(|message| message.content))
 }
 
-fn execute_segments(
+async fn execute_segments(
     segments: &[ParsedSegment],
     context: &mut ToolCallContext<'_>,
 ) -> Result<Vec<Value>, String> {
@@ -375,7 +376,7 @@ fn execute_segments(
                 (context.on_response_chunk)(Value::String(text.clone()));
             }
             ParsedSegment::ToolCall { tool_name, input } => {
-                if let Some(content) = execute_single_tool_call(tool_name, input, true, context)?
+                if let Some(content) = execute_single_tool_call(tool_name, input, true, context).await?
                     && !content.is_empty()
                 {
                     tool_results.extend(content);
@@ -446,7 +447,7 @@ fn handle_programmatic_error(
 }
 
 /// Run one programmatic step for a template.
-pub fn run_programmatic_step(
+pub async fn run_programmatic_step(
     mut params: RunProgrammaticStepParams<'_>,
 ) -> ProgrammaticRunResult {
     let template_id = params.template_id.to_string();
@@ -590,7 +591,7 @@ pub fn run_programmatic_step(
                         context_budget: params.context_budget,
                         on_response_chunk: params.on_response_chunk,
                     };
-                    match execute_segments(&segments, &mut context) {
+                    match execute_segments(&segments, &mut context).await {
                         Ok(results) => tool_result = results,
                         Err(message) => {
                             return handle_programmatic_error(
@@ -637,7 +638,9 @@ pub fn run_programmatic_step(
                         &input,
                         include_tool_call,
                         &mut context,
-                    ) {
+                    )
+                    .await
+                    {
                         Ok(content) => tool_result = content.unwrap_or_default(),
                         Err(message) => {
                             return handle_programmatic_error(
@@ -739,8 +742,8 @@ mod tests {
         assert!(public["messageHistory"].is_array());
     }
 
-    #[test]
-    fn generator_sequence_runs_and_cleans_up() {
+    #[tokio::test]
+    async fn generator_sequence_runs_and_cleans_up() {
         let temp = std::env::temp_dir().join("freebuff-programmatic-step-test");
         let executor = ToolExecutor::new(&temp);
         let web = WebToolContext::disabled();
@@ -778,7 +781,8 @@ mod tests {
             root_only_spawning: false,
             context_budget: None,
             logger: None,
-        });
+        })
+        .await;
         assert!(!result.end_turn);
         assert_eq!(result.generate_n, Some(2));
         assert_eq!(result.step_number, 1);

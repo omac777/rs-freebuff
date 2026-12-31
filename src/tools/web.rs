@@ -233,16 +233,16 @@ impl WebToolContext {
 }
 
 /// Execute a web-backed or skill tool. Returns None for names it does not own.
-pub fn execute_web_tool(
+pub async fn execute_web_tool(
     context: &WebToolContext,
     name: &str,
     input: &Value,
 ) -> Option<Result<Vec<ToolOutputPart>, ToolError>> {
     match name {
-        "web_search" => Some(web_search(context, input)),
-        "read_docs" => Some(read_docs(context, input)),
-        "generate_image" => Some(generate_image(context, input)),
-        "gravity_index" => Some(gravity_index(context, input)),
+        "web_search" => Some(web_search(context, input).await),
+        "read_docs" => Some(read_docs(context, input).await),
+        "generate_image" => Some(generate_image(context, input).await),
+        "gravity_index" => Some(gravity_index(context, input).await),
         "cloud_plan_ready" => Some(cloud_plan_ready(input)),
         "skill" => Some(skill(context, input)),
         _ => None,
@@ -308,7 +308,7 @@ fn optional_trimmed_string(
     }
 }
 
-fn web_search(context: &WebToolContext, input: &Value) -> Result<Vec<ToolOutputPart>, ToolError> {
+async fn web_search(context: &WebToolContext, input: &Value) -> Result<Vec<ToolOutputPart>, ToolError> {
     let query = require_non_empty_string("web_search", input, "query")?;
     if char_len(&query) > 200 {
         return Err(invalid("web_search", "query cannot exceed 200 characters"));
@@ -357,14 +357,15 @@ fn web_search(context: &WebToolContext, input: &Value) -> Result<Vec<ToolOutputP
             session_id: Some(context.client_session_id.clone()),
             repo_url: context.repo_url.clone(),
         },
-    );
+    )
+    .await;
     if let Some(error) = response.error {
         return json_part(json!({"errorMessage": error}));
     }
     json_part(json!({"result": response.result.unwrap_or_default()}))
 }
 
-fn read_docs(context: &WebToolContext, input: &Value) -> Result<Vec<ToolOutputPart>, ToolError> {
+async fn read_docs(context: &WebToolContext, input: &Value) -> Result<Vec<ToolOutputPart>, ToolError> {
     let library_title = require_non_empty_string("read_docs", input, "libraryTitle")?;
     let topic = require_non_empty_string("read_docs", input, "topic")?;
     let max_tokens = match input.get("max_tokens") {
@@ -387,7 +388,8 @@ fn read_docs(context: &WebToolContext, input: &Value) -> Result<Vec<ToolOutputPa
             max_tokens,
             repo_url: None,
         },
-    );
+    )
+    .await;
     if let Some(error) = response.error {
         let doc_message = format!(
             "Error fetching documentation for \"{library_title}\" (topic: {topic}): {error}"
@@ -397,7 +399,7 @@ fn read_docs(context: &WebToolContext, input: &Value) -> Result<Vec<ToolOutputPa
     json_part(json!({"documentation": response.documentation.unwrap_or_default()}))
 }
 
-fn generate_image(
+async fn generate_image(
     context: &WebToolContext,
     input: &Value,
 ) -> Result<Vec<ToolOutputPart>, ToolError> {
@@ -446,7 +448,8 @@ fn generate_image(
             aspect_ratio,
             image_url,
         },
-    );
+    )
+    .await;
     json_part(result)
 }
 
@@ -502,7 +505,7 @@ fn gravity_end_user_fields(run_metadata: &BTreeMap<String, String>) -> Map<Strin
     fields
 }
 
-fn gravity_index(context: &WebToolContext, input: &Value) -> Result<Vec<ToolOutputPart>, ToolError> {
+async fn gravity_index(context: &WebToolContext, input: &Value) -> Result<Vec<ToolOutputPart>, ToolError> {
     let Some(object) = input.as_object() else {
         return Err(invalid("gravity_index", "expected an object."));
     };
@@ -580,7 +583,7 @@ fn gravity_index(context: &WebToolContext, input: &Value) -> Result<Vec<ToolOutp
     }
     tool_input.insert("metadata".to_string(), Value::Object(metadata));
 
-    let response = call_gravity_index_api(&context.web_api, &Value::Object(tool_input));
+    let response = call_gravity_index_api(&context.web_api, &Value::Object(tool_input)).await;
     if let Some(error) = response.error {
         return json_part(json!({"errorMessage": error}));
     }
@@ -717,8 +720,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn definitions_cover_web_and_skill_tools() {
+    #[tokio::test]
+    async fn definitions_cover_web_and_skill_tools() {
         let tools = web_tool_definitions();
         for expected in [
             "web_search",
@@ -732,8 +735,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn surfaces_resolve_like_reference() {
+    #[tokio::test]
+    async fn surfaces_resolve_like_reference() {
         assert_eq!(gravity_surface("base"), "codebuff_cli");
         assert_eq!(gravity_surface("base-chat"), "freebuff_chat");
         assert_eq!(gravity_surface("freebuff-desktop-thread-local"), "freebuff_desktop");
@@ -758,8 +761,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn cloud_plan_ready_validates_and_returns_message() {
+    #[tokio::test]
+    async fn cloud_plan_ready_validates_and_returns_message() {
         let valid = json!({
             "summary": "A booking app",
             "stack": ["React", "Supabase"],
@@ -770,7 +773,7 @@ mod tests {
             &test_context(PathBuf::from(".")),
             "cloud_plan_ready",
             &valid,
-        )
+        ).await
         .unwrap()
         .unwrap();
         assert_eq!(
@@ -781,60 +784,60 @@ mod tests {
             &test_context(PathBuf::from(".")),
             "cloud_plan_ready",
             &json!({"summary": "x", "stack": [], "build_prompt": "y"})
-        )
+        ).await
         .unwrap()
         .is_err());
     }
 
-    #[test]
-    fn web_search_validates_query() {
+    #[tokio::test]
+    async fn web_search_validates_query() {
         let context = test_context(PathBuf::from("."));
-        assert!(execute_web_tool(&context, "web_search", &json!({"query": ""})).unwrap().is_err());
-        let result = execute_web_tool(&context, "web_search", &json!({"query": "rust async"})).unwrap().unwrap();
+        assert!(execute_web_tool(&context, "web_search", &json!({"query": ""})).await.unwrap().is_err());
+        let result = execute_web_tool(&context, "web_search", &json!({"query": "rust async"})).await.unwrap().unwrap();
         let ToolOutputPart::Json(value) = &result[0] else { panic!() };
         assert_eq!(value["errorMessage"], "Missing Codebuff base URL or API key");
     }
 
-    #[test]
-    fn gravity_requires_valid_action() {
+    #[tokio::test]
+    async fn gravity_requires_valid_action() {
         let context = test_context(PathBuf::from("."));
-        assert!(execute_web_tool(&context, "gravity_index", &json!({"action": "nope"})).unwrap().is_err());
-        let empty = execute_web_tool(&context, "gravity_index", &json!({"action": "search", "query": ""})).unwrap().unwrap();
+        assert!(execute_web_tool(&context, "gravity_index", &json!({"action": "nope"})).await.unwrap().is_err());
+        let empty = execute_web_tool(&context, "gravity_index", &json!({"action": "search", "query": ""})).await.unwrap().unwrap();
         let ToolOutputPart::Json(value) = &empty[0] else { panic!() };
         assert_eq!(value["errorMessage"], "Query cannot be empty");
-        let missing = execute_web_tool(&context, "gravity_index", &json!({"action": "list_categories"})).unwrap().unwrap();
+        let missing = execute_web_tool(&context, "gravity_index", &json!({"action": "list_categories"})).await.unwrap().unwrap();
         let ToolOutputPart::Json(value) = &missing[0] else { panic!() };
         assert_eq!(value["errorMessage"], "Missing Codebuff base URL or API key");
     }
 
-    #[test]
-    fn generate_image_validates_inputs() {
+    #[tokio::test]
+    async fn generate_image_validates_inputs() {
         let context = test_context(PathBuf::from("."));
-        assert!(execute_web_tool(&context, "generate_image", &json!({"prompt": ""})).unwrap().is_err());
+        assert!(execute_web_tool(&context, "generate_image", &json!({"prompt": ""})).await.unwrap().is_err());
         assert!(execute_web_tool(
             &context,
             "generate_image",
             &json!({"prompt": "a cat", "aspect_ratio": "5:1"})
-        )
+        ).await
         .unwrap()
         .is_err());
         assert!(execute_web_tool(
             &context,
             "generate_image",
             &json!({"prompt": "a cat", "image_url": "http://example.com/a.png"})
-        )
+        ).await
         .unwrap()
         .is_err());
-        let result = execute_web_tool(&context, "generate_image", &json!({"prompt": "a cat"})).unwrap().unwrap();
+        let result = execute_web_tool(&context, "generate_image", &json!({"prompt": "a cat"})).await.unwrap().unwrap();
         let ToolOutputPart::Json(value) = &result[0] else { panic!() };
         assert_eq!(value["errorMessage"], "Missing Codebuff base URL or API key");
     }
 
-    #[test]
-    fn skill_reports_missing_and_hidden_skills() {
+    #[tokio::test]
+    async fn skill_reports_missing_and_hidden_skills() {
         let root = std::env::temp_dir();
         let mut context = test_context(root);
-        let missing = execute_web_tool(&context, "skill", &json!({"name": "demo"}))
+        let missing = execute_web_tool(&context, "skill", &json!({"name": "demo"})).await
             .unwrap()
             .unwrap();
         let ToolOutputPart::Json(value) = &missing[0] else { panic!() };
@@ -850,7 +853,7 @@ mod tests {
             file_path: "/tmp/hidden/SKILL.md".to_string(),
         };
         context.skills.insert("hidden".to_string(), hidden);
-        let unavailable = execute_web_tool(&context, "skill", &json!({"name": "hidden"}))
+        let unavailable = execute_web_tool(&context, "skill", &json!({"name": "hidden"})).await
             .unwrap()
             .unwrap();
         let ToolOutputPart::Json(value) = &unavailable[0] else { panic!() };
@@ -860,8 +863,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn skill_returns_formatted_content() {
+    #[tokio::test]
+    async fn skill_returns_formatted_content() {
         let root = std::env::temp_dir().join(format!(
             "freebuff-web-skill-{}-{}",
             std::process::id(),
@@ -878,7 +881,7 @@ mod tests {
         )
         .unwrap();
         let context = test_context(root.clone());
-        let result = execute_web_tool(&context, "skill", &json!({"name": "demo"}))
+        let result = execute_web_tool(&context, "skill", &json!({"name": "demo"})).await
             .unwrap()
             .unwrap();
         let ToolOutputPart::Json(value) = &result[0] else { panic!() };
@@ -889,8 +892,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn skill_description_inserts_xml() {
+    #[tokio::test]
+    async fn skill_description_inserts_xml() {
         let text = skill_description("<available_skills></available_skills>");
         assert!(text.contains("<available_skills></available_skills>"));
         assert!(!text.contains(AVAILABLE_SKILLS_PLACEHOLDER));

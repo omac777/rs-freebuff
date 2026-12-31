@@ -251,7 +251,7 @@ impl<'a> StreamRunner<'a> {
         }));
     }
 
-    fn handle_text(&mut self, text: String) {
+    async fn handle_text(&mut self, text: String) {
         let parsed = parse_stream_chunk(&text, &mut self.xml_state);
         if !parsed.filtered_text.is_empty() {
             self.text_buffer.push_str(&parsed.filtered_text);
@@ -266,13 +266,13 @@ impl<'a> StreamRunner<'a> {
             }
             self.flush_text();
             // XML calls generate their own compact id inside execution.
-            self.execute_agent_tool(None, &call.tool_name, call.input, None);
+            self.execute_agent_tool(None, &call.tool_name, call.input, None).await;
         }
     }
 
     /// Execute one model tool call and record its call, result, events, and
     /// history. Enforces the per-response tool-call and follow-up caps.
-    fn execute_agent_tool(
+    async fn execute_agent_tool(
         &mut self,
         provider_tool_call_id: Option<&str>,
         tool_name: &str,
@@ -310,7 +310,8 @@ impl<'a> StreamRunner<'a> {
                 context_budget: self.context_budget,
             },
             &mut |event| events.push(event),
-        );
+        )
+        .await;
         for event in events {
             self.emit_tool_event(event);
         }
@@ -338,10 +339,10 @@ impl<'a> StreamRunner<'a> {
     }
 
     /// Handle one chunk. Returns `true` when the response was cut off.
-    fn handle_chunk(&mut self, chunk: StreamChunk) -> bool {
+    async fn handle_chunk(&mut self, chunk: StreamChunk) -> bool {
         match chunk {
             StreamChunk::Text { text, .. } => {
-                self.handle_text(text);
+                self.handle_text(text).await;
             }
             StreamChunk::Reasoning {
                 text,
@@ -374,7 +375,8 @@ impl<'a> StreamRunner<'a> {
                     &tool_name,
                     input,
                     provider_options,
-                );
+                )
+                .await;
             }
             StreamChunk::Error {
                 message,
@@ -504,7 +506,7 @@ fn tagged_user_message(content: &str, tags: &[&str]) -> Value {
 ///
 /// Returns an error when the recovery streak is at its limit; the failure
 /// message is meant for the user.
-pub fn process_stream(
+pub async fn process_stream(
     request: ProcessStreamRequest<'_>,
 ) -> Result<ProcessStreamResult, String> {
     let ProcessStreamRequest {
@@ -556,7 +558,7 @@ pub fn process_stream(
     );
     runner.finish_reason = runner.source.finish_reason();
     while let Some(chunk) = runner.source.next_chunk() {
-        if runner.handle_chunk(chunk) {
+        if runner.handle_chunk(chunk).await {
             runner.source.stop();
             break;
         }
@@ -605,7 +607,7 @@ mod tests {
         }))
     }
 
-    fn run(
+    async fn run(
         source: &mut MockSource,
         state: &mut AgentState,
         template: &AgentTemplate,
@@ -626,12 +628,13 @@ mod tests {
                 context_budget: None,
                 on_response_chunk: &mut write,
             })
+            .await
         };
         (result, events)
     }
 
-    #[test]
-    fn text_and_think_tags_become_history_and_deltas() {
+    #[tokio::test]
+    async fn text_and_think_tags_become_history_and_deltas() {
         let mut source = MockSource {
             chunks: VecDeque::from(vec![
                 StreamChunk::Text {
@@ -649,7 +652,7 @@ mod tests {
         let mut state = AgentState::new("agent-1");
         state.message_history.push(json!({"role": "user", "content": "hi"}));
         let template = template(vec![]);
-        let (result, events) = run(&mut source, &mut state, &template);
+        let (result, events) = run(&mut source, &mut state, &template).await;
         let result = result.unwrap();
         assert_eq!(result.full_response, "planningHello");
         assert_eq!(result.message_id.as_deref(), Some("msg-1"));
@@ -667,8 +670,8 @@ mod tests {
         assert!(events.iter().any(|event| event.as_str() == Some("Hello")));
     }
 
-    #[test]
-    fn xml_tool_call_runs_and_is_added_to_history() {
+    #[tokio::test]
+    async fn xml_tool_call_runs_and_is_added_to_history() {
         let mut source = MockSource {
             chunks: VecDeque::from(vec![StreamChunk::Text {
                 text: "Checking <read_files><paths>[\"missing.txt\"]</paths></read_files>".to_string(),
@@ -680,7 +683,7 @@ mod tests {
         let mut state = AgentState::new("agent-1");
         state.message_history.push(json!({"role": "user", "content": "go"}));
         let template = template(vec!["read_files"]);
-        let (result, events) = run(&mut source, &mut state, &template);
+        let (result, events) = run(&mut source, &mut state, &template).await;
         let result = result.unwrap();
         assert_eq!(result.tool_calls.len(), 1);
         assert_eq!(result.tool_calls[0]["toolName"], "read_files");
@@ -705,8 +708,8 @@ mod tests {
         assert_eq!(call_message["content"][0]["toolName"], "read_files");
     }
 
-    #[test]
-    fn tool_call_errors_are_noted_and_recovery_gives_up_at_the_limit() {
+    #[tokio::test]
+    async fn tool_call_errors_are_noted_and_recovery_gives_up_at_the_limit() {
         let mut source = MockSource {
             chunks: VecDeque::from(vec![StreamChunk::Error {
                 message: "bad call".to_string(),
@@ -718,7 +721,7 @@ mod tests {
         };
         let mut state = AgentState::new("agent-1");
         let template = template(vec![]);
-        let (result, _events) = run(&mut source, &mut state, &template);
+        let (result, _events) = run(&mut source, &mut state, &template).await;
         let result = result.unwrap();
         assert!(result.had_tool_call_error);
         assert_eq!(state.message_history.len(), 1);
@@ -753,7 +756,7 @@ mod tests {
         };
         let mut state = AgentState::new("agent-1");
         state.message_history = notes;
-        let (result, _events) = run(&mut give_up_source, &mut state, &template);
+        let (result, _events) = run(&mut give_up_source, &mut state, &template).await;
         let error = result.unwrap_err();
         assert!(error.contains("could not confirm that the provider finished"));
         assert!(error.ends_with("Last error: reset"));

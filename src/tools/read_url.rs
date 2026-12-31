@@ -11,7 +11,6 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use super::{ToolError, ToolOutputPart};
-use crate::download::block_on;
 
 const DEFAULT_MAX_CHARS: usize = 20_000;
 const MAX_RESPONSE_BYTES: usize = 2_000_000;
@@ -559,24 +558,11 @@ fn truncate_text(text: &str, max_chars: usize) -> (String, bool) {
 
 /// Fetch and read one URL. Transport, SSRF, and content failures come back as
 /// `{"url": ..., "errorMessage": ...}` like the runtime.
-pub fn read_url(url: &str, max_chars: usize) -> Value {
-    read_url_with(url, max_chars, true, &default_lookup_host, &is_blocked_address)
+pub async fn read_url(url: &str, max_chars: usize) -> Value {
+    read_url_with(url, max_chars, true, &default_lookup_host, &is_blocked_address).await
 }
 
-pub fn read_url_with(
-    url: &str,
-    max_chars: usize,
-    resolve_dns: bool,
-    lookup_host: HostLookup<'_>,
-    is_blocked: AddressPolicy<'_>,
-) -> Value {
-    block_on(read_url_with_async(
-        url, max_chars, resolve_dns, lookup_host, is_blocked,
-    ))
-}
-
-/// Async version of [`read_url_with`].
-pub async fn read_url_with_async(
+pub async fn read_url_with(
     url: &str,
     max_chars: usize,
     resolve_dns: bool,
@@ -678,7 +664,7 @@ fn invalid(message: &str) -> ToolError {
     ToolError::new(format!("Invalid parameters for read_url: {message}"))
 }
 
-pub fn read_url_call(input: &Value) -> Result<Vec<ToolOutputPart>, ToolError> {
+pub async fn read_url_call(input: &Value) -> Result<Vec<ToolOutputPart>, ToolError> {
     let url = input
         .get("url")
         .and_then(Value::as_str)
@@ -711,7 +697,9 @@ pub fn read_url_call(input: &Value) -> Result<Vec<ToolOutputPart>, ToolError> {
             _ => return Err(invalid("max_chars must be an integer from 1000 to 50000.")),
         },
     };
-    Ok(vec![ToolOutputPart::Json(read_url(url, max_chars))])
+    Ok(vec![ToolOutputPart::Json(
+        read_url(url, max_chars).await,
+    )])
 }
 
 #[cfg(test)]
@@ -824,11 +812,11 @@ mod tests {
         assert_eq!(same, "abc");
     }
 
-    #[test]
-    fn handler_validates_inputs() {
-        assert!(read_url_call(&json!({})).is_err());
-        assert!(read_url_call(&json!({"url": "ftp://example.com"})).is_err());
-        assert!(read_url_call(&json!({"url": "https://example.com", "max_chars": 5})).is_err());
-        assert!(read_url_call(&json!({"url": "https://example.com", "objective": " "})).is_err());
+    #[tokio::test]
+    async fn handler_validates_inputs() {
+        assert!(read_url_call(&json!({})).await.is_err());
+        assert!(read_url_call(&json!({"url": "ftp://example.com"})).await.is_err());
+        assert!(read_url_call(&json!({"url": "https://example.com", "max_chars": 5})).await.is_err());
+        assert!(read_url_call(&json!({"url": "https://example.com", "objective": " "})).await.is_err());
     }
 }

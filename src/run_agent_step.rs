@@ -223,7 +223,7 @@ fn parse_n_responses(raw: &str, n: u32) -> Result<Vec<String>, String> {
 }
 
 /// Run one step of the agent loop.
-pub fn run_agent_step(params: RunAgentStepParams<'_>) -> Result<RunAgentStepResult, StepFailure> {
+pub async fn run_agent_step(params: RunAgentStepParams<'_>) -> Result<RunAgentStepResult, StepFailure> {
     let RunAgentStepParams {
         api_key,
         client_session_id,
@@ -401,6 +401,7 @@ pub fn run_agent_step(params: RunAgentStepParams<'_>) -> Result<RunAgentStepResu
         context_budget,
         on_response_chunk,
     })
+    .await
     .map_err(StepFailure::Stream);
 
     // A receipt is a baseline for the request that produced it, never for a
@@ -647,8 +648,8 @@ mod tests {
         AgentTemplate::new(raw)
     }
 
-    #[test]
-    fn model_capability_checks() {
+    #[tokio::test]
+    async fn model_capability_checks() {
         assert!(!supports_assistant_prefill("anthropic/claude-sonnet-4.6"));
         assert!(!supports_assistant_prefill("anthropic/claude-opus-4.7"));
         assert!(supports_assistant_prefill("anthropic/claude-sonnet-4.5"));
@@ -658,8 +659,8 @@ mod tests {
         assert!(!supports_cache_control("deepseek/v4"));
     }
 
-    #[test]
-    fn step_with_text_ends_the_turn() {
+    #[tokio::test]
+    async fn step_with_text_ends_the_turn() {
         let temp = std::env::temp_dir().join("freebuff-run-agent-step-test");
         let executor = ToolExecutor::new(&temp);
         let web = WebToolContext::disabled();
@@ -706,6 +707,7 @@ mod tests {
                 context_budget: None,
                 on_response_chunk: &mut write,
             })
+            .await
         }
         .unwrap();
         assert!(result.should_end_turn);
@@ -722,8 +724,8 @@ mod tests {
         }));
     }
 
-    #[test]
-    fn step_ceiling_ends_turn_with_warning() {
+    #[tokio::test]
+    async fn step_ceiling_ends_turn_with_warning() {
         let temp = std::env::temp_dir().join("freebuff-run-agent-step-test-2");
         let executor = ToolExecutor::new(&temp);
         let web = WebToolContext::disabled();
@@ -759,6 +761,7 @@ mod tests {
                 context_budget: None,
                 on_response_chunk: &mut write,
             })
+            .await
         }
         .unwrap();
         assert!(result.should_end_turn);
@@ -771,8 +774,8 @@ mod tests {
             .contains("too many times in a row"));
     }
 
-    #[test]
-    fn root_empty_reply_gets_one_more_step() {
+    #[tokio::test]
+    async fn root_empty_reply_gets_one_more_step() {
         let temp = std::env::temp_dir().join("freebuff-run-agent-step-test-3");
         let executor = ToolExecutor::new(&temp);
         let web = WebToolContext::disabled();
@@ -820,6 +823,7 @@ mod tests {
                 context_budget: None,
                 on_response_chunk: &mut write,
             })
+            .await
         }
         .unwrap();
         // render_ui does not force a step, the reply has no text, so the root

@@ -5,6 +5,7 @@
 
 use serde_json::{Value, json};
 
+use async_trait::async_trait;
 use crate::agent_id::normalize_agent_id_for_lookup;
 use crate::agent_state::AgentState;
 use crate::agent_template::{AgentTemplate, LocalAgentTemplates};
@@ -95,8 +96,9 @@ pub struct MainPromptLoopOutcome {
 }
 
 /// Runs the agent step loop for one main prompt.
+#[async_trait(?Send)]
 pub trait MainPromptLoop {
-    fn run(
+    async fn run(
         &mut self,
         request: MainPromptLoopRequest,
         on_response_chunk: &mut dyn FnMut(Value),
@@ -131,7 +133,7 @@ pub struct MainPromptRequest<'a> {
 }
 
 /// Pick the main agent, then run its step loop with the session state.
-pub fn main_prompt(request: MainPromptRequest<'_>) -> Result<MainPromptResult, MainPromptError> {
+pub async fn main_prompt(request: MainPromptRequest<'_>) -> Result<MainPromptResult, MainPromptError> {
     let MainPromptRequest {
         agent_id,
         cost_mode,
@@ -165,24 +167,26 @@ pub fn main_prompt(request: MainPromptRequest<'_>) -> Result<MainPromptResult, M
     main_agent_state.agent_type = Some(agent_type.clone());
 
     let user_input_id = prompt_id.clone();
-    let outcome = runner.run(
-        MainPromptLoopRequest {
-            agent_state: main_agent_state,
-            agent_type,
-            agent_template,
-            prompt,
-            content,
-            prompt_id,
-            prompt_params,
-            fingerprint_id,
-            file_context: file_context.clone(),
-            cost_mode: cost_mode.map(str::to_string),
-            local_agent_templates: local_agent_templates.clone(),
-            user_input_id,
-            ancestor_run_ids: Vec::new(),
-        },
-        on_response_chunk,
-    )?;
+    let outcome = runner
+        .run(
+            MainPromptLoopRequest {
+                agent_state: main_agent_state,
+                agent_type,
+                agent_template,
+                prompt,
+                content,
+                prompt_id,
+                prompt_params,
+                fingerprint_id,
+                file_context: file_context.clone(),
+                cost_mode: cost_mode.map(str::to_string),
+                local_agent_templates: local_agent_templates.clone(),
+                user_input_id,
+                ancestor_run_ids: Vec::new(),
+            },
+            on_response_chunk,
+        )
+        .await?;
 
     Ok(MainPromptResult {
         session_state: MainPromptSessionState {
@@ -210,7 +214,7 @@ pub struct CallMainPromptRequest<'a> {
 
 /// Host-facing prompt call: reset credits, append tool results, assemble local
 /// templates, send start/finish chunks and the final prompt response.
-pub fn call_main_prompt(request: CallMainPromptRequest<'_>) -> MainPromptResult {
+pub async fn call_main_prompt(request: CallMainPromptRequest<'_>) -> MainPromptResult {
     let CallMainPromptRequest {
         prompt_id,
         agent_id,
@@ -296,6 +300,7 @@ pub fn call_main_prompt(request: CallMainPromptRequest<'_>) -> MainPromptResult 
             runner,
             on_response_chunk: &mut on_chunk,
         })
+        .await
     };
 
     let (session_state, output) = match result {
@@ -407,8 +412,9 @@ mod tests {
         seen_agent_type: Option<String>,
     }
 
+    #[async_trait(?Send)]
     impl MainPromptLoop for FakeLoop {
-        fn run(
+        async fn run(
             &mut self,
             request: MainPromptLoopRequest,
             on_response_chunk: &mut dyn FnMut(Value),
@@ -461,8 +467,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn call_main_prompt_sends_the_full_action_sequence() {
+    #[tokio::test]
+    async fn call_main_prompt_sends_the_full_action_sequence() {
         let mut actions = Vec::new();
         let mut runner = FakeLoop {
             seen_agent_type: None,
@@ -489,6 +495,7 @@ mod tests {
                 send_action: &mut send,
                 runner: &mut runner,
             })
+            .await
         };
         assert_eq!(runner.seen_agent_type.as_deref(), Some("base"));
         assert_eq!(actions.len(), 4);
@@ -505,8 +512,8 @@ mod tests {
         assert_eq!(result.output["type"], "lastMessage");
     }
 
-    #[test]
-    fn invalid_local_agent_config_sends_prompt_error() {
+    #[tokio::test]
+    async fn invalid_local_agent_config_sends_prompt_error() {
         let mut actions = Vec::new();
         let mut runner = FakeLoop {
             seen_agent_type: None,
@@ -534,6 +541,7 @@ mod tests {
                 send_action: &mut send,
                 runner: &mut runner,
             })
+            .await
         };
         assert_eq!(actions.len(), 1);
         assert_eq!(actions[0]["type"], "prompt-error");

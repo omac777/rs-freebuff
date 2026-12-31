@@ -214,7 +214,6 @@ impl ToolExecutor {
             "run_terminal_command" => terminal::run_terminal_command(&self.project_root, input),
             "run_file_change_hooks" => Ok(terminal::run_file_change_hooks(input)),
             "code_search" => code_search::code_search(&self.project_root, input),
-            "read_url" => read_url::read_url_call(input),
             "read_subtree" => subtree::read_subtree(&self.file_context, input),
             "propose_write_file" => {
                 let mut store = self.proposed.lock().unwrap_or_else(|e| e.into_inner());
@@ -240,7 +239,7 @@ impl ToolExecutor {
     }
 
     /// Execute a local or session tool call with the agent state attached.
-    pub fn execute_with_state(
+    pub async fn execute_with_state(
         &self,
         state: &mut AgentState,
         name: &str,
@@ -248,6 +247,12 @@ impl ToolExecutor {
         tool_names: &[String],
     ) -> Vec<ToolOutputPart> {
         let input = repair_input(name, raw_input);
+        if name == "read_url" {
+            return match read_url::read_url_call(&input).await {
+                Ok(parts) => parts,
+                Err(error) => vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))],
+            };
+        }
         match self.execute_local(name, &input) {
             Ok(parts) => parts,
             Err(error) if error.message.starts_with("Unknown tool:") => {
@@ -270,7 +275,7 @@ impl ToolExecutor {
     }
 
     /// Execute a local, session, or web-backed tool with the full context.
-    pub fn execute_with_context(
+    pub async fn execute_with_context(
         &self,
         state: &mut AgentState,
         name: &str,
@@ -279,6 +284,12 @@ impl ToolExecutor {
         web: &web::WebToolContext,
     ) -> Vec<ToolOutputPart> {
         let input = repair_input(name, raw_input);
+        if name == "read_url" {
+            return match read_url::read_url_call(&input).await {
+                Ok(parts) => parts,
+                Err(error) => vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))],
+            };
+        }
         match self.execute_local(name, &input) {
             Ok(parts) => parts,
             Err(error) if error.message.starts_with("Unknown tool:") => {
@@ -304,7 +315,7 @@ impl ToolExecutor {
                         }
                     };
                 }
-                if let Some(result) = web::execute_web_tool(web, name, &input) {
+                if let Some(result) = web::execute_web_tool(web, name, &input).await {
                     return match result {
                         Ok(parts) => parts,
                         Err(error) => {
