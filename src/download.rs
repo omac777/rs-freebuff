@@ -384,6 +384,56 @@ pub fn api_json_request<E: Fn(&str) -> Option<String>>(
     Ok((status, text))
 }
 
+/// POST a JSON body to the Codebuff web API. Sends both auth headers and
+/// never follows redirects, matching `/api/v1/*` calls.
+pub fn web_api_post(
+    url: &str,
+    body: &serde_json::Value,
+    api_key: &str,
+    timeout: Duration,
+    user_agent: &str,
+    get_env: &dyn Fn(&str) -> Option<String>,
+) -> Result<(u16, String), DownloadError> {
+    let config = ClientConfig {
+        user_agent: user_agent.to_string(),
+        timeout,
+        ..ClientConfig::default()
+    };
+    let env = |key: &str| get_env(key);
+    let agent = build_agent(&config, url, &env)?;
+    let response = match agent
+        .post(url)
+        .set("content-type", "application/json")
+        .set("authorization", &format!("Bearer {api_key}"))
+        .set("x-codebuff-api-key", api_key)
+        .send_string(&body.to_string())
+    {
+        Ok(response) => response,
+        Err(ureq::Error::Status(_, response)) => response,
+        Err(ureq::Error::Transport(error)) => {
+            return Err(DownloadError::new(
+                format!("Request failed: {error}"),
+                true,
+                Some(url.to_string()),
+            ));
+        }
+    };
+    let status = response.status();
+    let mut text = String::new();
+    response
+        .into_reader()
+        .take(MAX_TEXT_BYTES)
+        .read_to_string(&mut text)
+        .map_err(|error| {
+            DownloadError::new(
+                format!("Failed to read response: {error}"),
+                true,
+                Some(url.to_string()),
+            )
+        })?;
+    Ok((status, text))
+}
+
 /// One streaming API response: status plus an unbuffered body reader.
 pub struct ApiStreamResponse {
     pub status: u16,

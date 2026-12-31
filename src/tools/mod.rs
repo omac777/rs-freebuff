@@ -1,6 +1,7 @@
 //! Local tool registry for the agent runtime: tool definitions, input repair,
 //! and execution. Mirrors `common/src/tools/params/` and the SDK handlers.
 
+pub mod call;
 pub mod code_search;
 pub mod edit;
 pub mod files;
@@ -9,6 +10,8 @@ pub mod paths;
 pub mod session;
 pub mod terminal;
 pub mod text;
+pub mod web;
+pub mod web_api;
 
 use std::path::PathBuf;
 
@@ -123,6 +126,47 @@ impl ToolExecutor {
             Err(error) => vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))],
         }
     }
+
+    /// Execute a local, session, or web-backed tool with the full context.
+    pub fn execute_with_context(
+        &self,
+        state: &mut AgentState,
+        name: &str,
+        raw_input: &Value,
+        tool_names: &[String],
+        web: &web::WebToolContext,
+    ) -> Vec<ToolOutputPart> {
+        let input = repair_input(name, raw_input);
+        match self.execute_local(name, &input) {
+            Ok(parts) => parts,
+            Err(error) if error.message.starts_with("Unknown tool:") => {
+                if let Some(result) = session::execute_session_tool(
+                    state,
+                    name,
+                    &input,
+                    tool_names,
+                    &self.project_root,
+                ) {
+                    return match result {
+                        Ok(parts) => parts,
+                        Err(error) => {
+                            vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))]
+                        }
+                    };
+                }
+                if let Some(result) = web::execute_web_tool(web, name, &input) {
+                    return match result {
+                        Ok(parts) => parts,
+                        Err(error) => {
+                            vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))]
+                        }
+                    };
+                }
+                vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))]
+            }
+            Err(error) => vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))],
+        }
+    }
 }
 
 fn json_part(value: Value) -> Result<Vec<ToolOutputPart>, ToolError> {
@@ -207,10 +251,20 @@ pub fn build_run_terminal_command_description(attribution: bool) -> String {
     body.trim().to_string()
 }
 
-/// The local and session tool definitions together.
+/// The local, session, and web tool definitions together.
 pub fn all_tool_definitions() -> Vec<FunctionTool> {
     let mut tools = tool_definitions();
     tools.extend(session::session_tool_definitions());
+    tools.extend(web::web_tool_definitions());
+    tools
+}
+
+/// Like `all_tool_definitions`, with the available skills inserted into the
+/// skill tool description.
+pub fn all_tool_definitions_with_skills(skills: &crate::skills::SkillsMap) -> Vec<FunctionTool> {
+    let mut tools = tool_definitions();
+    tools.extend(session::session_tool_definitions());
+    tools.extend(web::web_tool_definitions_with_skills(skills));
     tools
 }
 
@@ -672,6 +726,20 @@ fn repair_render_ui(input: &Value) -> Value {
     Value::Object(repaired)
 }
 
+fn repair_web_search(input: &Value) -> Value {
+    let Some(object) = input.as_object() else {
+        return input.clone();
+    };
+    let mut repaired = object.clone();
+    if let Some(Value::Array(queries)) = repaired.get("additional_queries").cloned() {
+        repaired.insert(
+            "additional_queries".to_string(),
+            Value::Array(queries.into_iter().take(2).collect()),
+        );
+    }
+    Value::Object(repaired)
+}
+
 fn repair_apply_patch(input: &Value) -> Value {
     let Some(object) = input.as_object() else {
         return input.clone();
@@ -697,6 +765,7 @@ pub fn repair_input(name: &str, input: &Value) -> Value {
         "ask_user" => repair_ask_user(input),
         "suggest_followups" => repair_suggest_followups(input),
         "render_ui" => repair_render_ui(input),
+        "web_search" => repair_web_search(input),
         _ => input.clone(),
     }
 }
