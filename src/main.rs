@@ -70,7 +70,7 @@ fn main() -> ExitCode {
             return run_on_runtime(run_doctor_cli(&[]));
         }
         Some(CliCommand::Import) => {
-            return run_import_command();
+            return run_on_runtime(run_import_command());
         }
         None => {}
     }
@@ -84,7 +84,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_import_command() -> ExitCode {
+async fn run_import_command() -> ExitCode {
     let Ok((platform, _arch)) = platform_and_arch() else {
         eprintln!("Unsupported platform: {} {}", env::consts::OS, env::consts::ARCH);
         return ExitCode::from(1);
@@ -106,7 +106,10 @@ fn run_import_command() -> ExitCode {
         timeout: Duration::from_millis(20_000),
         max_redirects: 10,
     };
-    println!("{}", freebuff::setup_import_local::run_import_cli(&config, &client));
+    println!(
+        "{}",
+        freebuff::setup_import_local::run_import_cli(&config, &client).await
+    );
     ExitCode::SUCCESS
 }
 

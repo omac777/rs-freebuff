@@ -417,18 +417,6 @@ pub async fn web_api_post_async(
     Ok((status, text))
 }
 
-/// Send an authenticated JSON request without following redirects.
-pub fn api_json_request<E: Fn(&str) -> Option<String>>(
-    method: &str,
-    url: &str,
-    body: Option<&serde_json::Value>,
-    token: &str,
-    config: &ClientConfig,
-    get_env: &E,
-) -> Result<(u16, String), DownloadError> {
-    block_on(api_json_request_async(method, url, body, token, config, get_env))
-}
-
 /// POST a JSON body to the Codebuff web API. Sends both auth headers and
 /// never follows redirects, matching `/api/v1/*` calls.
 pub fn web_api_post(

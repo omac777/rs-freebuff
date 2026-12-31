@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use async_trait::async_trait;
 use hmac::{Hmac, Mac};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -179,11 +180,12 @@ pub struct SetupImportResult {
     pub reason: Option<String>,
 }
 
+#[async_trait(?Send)]
 pub trait SetupImportSinks {
-    fn skill(&mut self, skill: &CloudSkill, item: &SetupImportItem) -> SetupImportOutcome;
-    fn instructions(&mut self, text: &str, item: &SetupImportItem) -> SetupImportOutcome;
-    fn hook(&mut self, hook: &HookAddInput, item: &SetupImportItem) -> SetupImportOutcome;
-    fn mcp(
+    async fn skill(&mut self, skill: &CloudSkill, item: &SetupImportItem) -> SetupImportOutcome;
+    async fn instructions(&mut self, text: &str, item: &SetupImportItem) -> SetupImportOutcome;
+    async fn hook(&mut self, hook: &HookAddInput, item: &SetupImportItem) -> SetupImportOutcome;
+    async fn mcp(
         &mut self,
         name: &str,
         config: &SetupImportMcp,
@@ -1761,7 +1763,7 @@ pub fn scan_agent_setup(options: &SetupImportOptions) -> Vec<SetupImportItem> {
 /// Re-scan, then apply each selected id in input order. A selected id whose
 /// source changed is reported as stale; an item that cannot be applied is
 /// reported as unsupported.
-pub fn apply_agent_setup(
+pub async fn apply_agent_setup(
     options: &SetupImportOptions,
     ids: &[String],
     sinks: &mut dyn SetupImportSinks,
@@ -1793,11 +1795,13 @@ pub fn apply_agent_setup(
         };
         let outcome = match candidate {
             LocalCandidate::Skill { value } | LocalCandidate::Command { value } => {
-                sinks.skill(value, &scanned.item)
+                sinks.skill(value, &scanned.item).await
             }
-            LocalCandidate::Instructions { value } => sinks.instructions(value, &scanned.item),
-            LocalCandidate::Hook { value } => sinks.hook(value, &scanned.item),
-            LocalCandidate::Mcp { name, value } => sinks.mcp(name, value, &scanned.item),
+            LocalCandidate::Instructions { value } => {
+                sinks.instructions(value, &scanned.item).await
+            }
+            LocalCandidate::Hook { value } => sinks.hook(value, &scanned.item).await,
+            LocalCandidate::Mcp { name, value } => sinks.mcp(name, value, &scanned.item).await,
         };
         results.push(SetupImportResult {
             id: id.clone(),

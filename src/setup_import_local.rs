@@ -10,6 +10,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
+use async_trait::async_trait;
 use base64::Engine;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -20,7 +21,7 @@ use uuid::Uuid;
 
 use crate::config::Config;
 use crate::doctor_network::api_base_url;
-use crate::download::{ClientConfig, api_json_request};
+use crate::download::{ClientConfig, api_json_request_async};
 use crate::login::read_auth_token;
 use crate::setup_import::{
     CloudSkill, HookAddInput, HOOKS_LIMIT, ItemStatus, LocalCandidate, SetupImportItem,
@@ -719,7 +720,7 @@ fn json_ok(status: u16) -> bool {
     (200..300).contains(&status)
 }
 
-pub fn account_skill<E: Fn(&str) -> Option<String>>(
+pub async fn account_skill<E: Fn(&str) -> Option<String>>(
     token: &str,
     base: &str,
     client: &ClientConfig,
@@ -728,7 +729,7 @@ pub fn account_skill<E: Fn(&str) -> Option<String>>(
 ) -> SetupImportOutcome {
     let url = format!("{base}{ACCOUNT_SKILLS_STATE_PATH}");
     for _ in 0..3 {
-        let Ok((status, text)) = api_json_request("GET", &url, None, token, client, get_env) else {
+        let Ok((status, text)) = api_json_request_async("GET", &url, None, token, client, get_env).await else {
             return SetupImportOutcome::Failed;
         };
         if !json_ok(status) {
@@ -769,7 +770,8 @@ pub fn account_skill<E: Fn(&str) -> Option<String>>(
             "encoding": "base64",
             "data": base64::engine::general_purpose::STANDARD.encode(bytes),
         });
-        let Ok((status, _)) = api_json_request("PUT", &url, Some(&encoded), token, client, get_env)
+        let Ok((status, _)) =
+            api_json_request_async("PUT", &url, Some(&encoded), token, client, get_env).await
         else {
             return SetupImportOutcome::Failed;
         };
@@ -785,7 +787,7 @@ pub fn account_skill<E: Fn(&str) -> Option<String>>(
     SetupImportOutcome::Conflict
 }
 
-pub fn account_instructions<E: Fn(&str) -> Option<String>>(
+pub async fn account_instructions<E: Fn(&str) -> Option<String>>(
     token: &str,
     base: &str,
     client: &ClientConfig,
@@ -794,7 +796,7 @@ pub fn account_instructions<E: Fn(&str) -> Option<String>>(
     text: &str,
 ) -> SetupImportOutcome {
     let url = format!("{base}{ACCOUNT_INSTRUCTIONS_PATH}");
-    let Ok((status, body)) = api_json_request("GET", &url, None, token, client, get_env) else {
+    let Ok((status, body)) = api_json_request_async("GET", &url, None, token, client, get_env).await else {
         return SetupImportOutcome::Failed;
     };
     if !json_ok(status) {
@@ -812,7 +814,8 @@ pub fn account_instructions<E: Fn(&str) -> Option<String>>(
         "sourceKey": source_key,
         "instructions": text,
     });
-    let Ok((status, applied)) = api_json_request("POST", &url, Some(&payload), token, client, get_env)
+    let Ok((status, applied)) =
+        api_json_request_async("POST", &url, Some(&payload), token, client, get_env).await
     else {
         return SetupImportOutcome::Failed;
     };
@@ -897,8 +900,9 @@ impl InteractiveSinks<'_> {
     }
 }
 
+#[async_trait(?Send)]
 impl SetupImportSinks for InteractiveSinks<'_> {
-    fn skill(&mut self, skill: &CloudSkill, item: &SetupImportItem) -> SetupImportOutcome {
+    async fn skill(&mut self, skill: &CloudSkill, item: &SetupImportItem) -> SetupImportOutcome {
         let Some(token) = self.token.clone() else {
             return SetupImportOutcome::Failed;
         };
@@ -910,9 +914,10 @@ impl SetupImportSinks for InteractiveSinks<'_> {
             &|name| self.get_env(name),
             skill,
         )
+        .await
     }
 
-    fn instructions(&mut self, text: &str, item: &SetupImportItem) -> SetupImportOutcome {
+    async fn instructions(&mut self, text: &str, item: &SetupImportItem) -> SetupImportOutcome {
         let Some(token) = self.token.clone() else {
             return SetupImportOutcome::Failed;
         };
@@ -934,13 +939,14 @@ impl SetupImportSinks for InteractiveSinks<'_> {
             item,
             text,
         )
+        .await
     }
 
-    fn hook(&mut self, hook: &HookAddInput, _item: &SetupImportItem) -> SetupImportOutcome {
+    async fn hook(&mut self, hook: &HookAddInput, _item: &SetupImportItem) -> SetupImportOutcome {
         import_hook_off(self.home, hook)
     }
 
-    fn mcp(
+    async fn mcp(
         &mut self,
         name: &str,
         config: &SetupImportMcp,
@@ -977,7 +983,7 @@ impl SetupImportSinks for InteractiveSinks<'_> {
 
 /// Run the interactive `/import` flow. Prompts are printed directly; the
 /// returned string is the final message to show in the terminal.
-pub fn run_import_cli(config: &Config, client: &ClientConfig) -> String {
+pub async fn run_import_cli(config: &Config, client: &ClientConfig) -> String {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return "Open an interactive terminal to review your setup.".to_string();
     }
@@ -1087,7 +1093,8 @@ pub fn run_import_cli(config: &Config, client: &ClientConfig) -> String {
         &SetupImportOptions::with_home(home.clone()),
         &ids,
         &mut sinks,
-    );
+    )
+    .await;
     let outcomes: HashMap<&str, &SetupImportResult> = results
         .iter()
         .map(|result| (result.id.as_str(), result))
