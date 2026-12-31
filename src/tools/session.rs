@@ -471,7 +471,7 @@ pub fn latest_recorded_todo_list_key(messages: &[Value]) -> Option<String> {
 
 // -------------------------------------------------------------------- handlers
 
-fn validate_string_list(input: &Value) -> Result<(), ToolError> {
+pub(crate) fn validate_ask_user_input(input: &Value) -> Result<(), ToolError> {
     let Some(questions) = input.get("questions").and_then(Value::as_array) else {
         return Err(ToolError::new("Must provide at least one question"));
     };
@@ -590,7 +590,7 @@ pub fn execute_session_tool(
 ) -> Option<Result<Vec<ToolOutputPart>, ToolError>> {
     match name {
         "ask_user" => Some(
-            validate_string_list(input)
+            validate_ask_user_input(input)
                 .map(|()| {
                     vec![ToolOutputPart::Json(json!({
                         "errorMessage": "ask_user needs a client answer; the client handler is not attached to this runtime layer."

@@ -135,6 +135,7 @@ pub struct ToolExecutor {
     pub root_only_spawning: bool,
     spawn_runtime: Option<Mutex<SpawnRuntime>>,
     find_files_runtime: Option<Mutex<crate::find_files::FindFilesRuntime>>,
+    client_tool_runtime: Option<Mutex<crate::client_tools::ClientToolRuntime>>,
     proposed: Mutex<propose::ProposedContentStore>,
 }
 
@@ -149,6 +150,7 @@ impl ToolExecutor {
             root_only_spawning: false,
             spawn_runtime: None,
             find_files_runtime: None,
+            client_tool_runtime: None,
             proposed: Mutex::new(propose::ProposedContentStore::default()),
         }
     }
@@ -165,6 +167,17 @@ impl ToolExecutor {
             state: spawn_agents::SpawnRuntimeState::new(),
             event_sink,
         }));
+        self
+    }
+
+    /// Wire in the client tool-call handler for `browser_logs` and `ask_user`.
+    pub fn with_client_tool_handler(
+        mut self,
+        handler: Box<dyn crate::client_tools::ClientToolCallHandler>,
+    ) -> Self {
+        self.client_tool_runtime = Some(Mutex::new(
+            crate::client_tools::ClientToolRuntime { handler },
+        ));
         self
     }
 
@@ -291,6 +304,12 @@ impl ToolExecutor {
                 Err(error) => vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))],
             };
         }
+        if let Some(result) = self.execute_client_tool(name, &input).await {
+            return match result {
+                Ok(parts) => parts,
+                Err(error) => vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))],
+            };
+        }
         match self.execute_local(name, &input) {
             Ok(parts) => parts,
             Err(error) if error.message.starts_with("Unknown tool:") => {
@@ -348,6 +367,12 @@ impl ToolExecutor {
                 Err(error) => vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))],
             };
         }
+        if let Some(result) = self.execute_client_tool(name, &input).await {
+            return match result {
+                Ok(parts) => parts,
+                Err(error) => vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))],
+            };
+        }
         match self.execute_local(name, &input) {
             Ok(parts) => parts,
             Err(error) if error.message.starts_with("Unknown tool:") => {
@@ -386,6 +411,32 @@ impl ToolExecutor {
             Err(error) => vec![ToolOutputPart::Json(json!({"errorMessage": error.message}))],
         }
     }
+    /// Dispatch client-backed tools (`browser_logs` and `ask_user`) when a
+    /// client handler is configured.
+    #[allow(clippy::await_holding_lock)]
+    async fn execute_client_tool(
+        &self,
+        name: &str,
+        input: &Value,
+    ) -> Option<Result<Vec<ToolOutputPart>, ToolError>> {
+        if !matches!(name, "browser_logs" | "ask_user") {
+            return None;
+        }
+        let runtime = self.client_tool_runtime.as_ref()?;
+        let mut runtime = runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Some(match name {
+            "browser_logs" => {
+                crate::client_tools::handle_browser_logs(input, runtime.handler.as_mut()).await
+            }
+            "ask_user" => {
+                crate::client_tools::handle_ask_user(input, runtime.handler.as_mut()).await
+            }
+            _ => None?,
+        })
+    }
+
     /// Dispatch `find_files` when a find-files runtime is configured.
     #[allow(clippy::await_holding_lock)]
     async fn execute_find_files(
@@ -664,6 +715,7 @@ pub fn all_tool_definitions() -> Vec<FunctionTool> {
     tools.extend(spawn_tool_definitions());
     tools.extend(session::session_tool_definitions());
     tools.extend(web::web_tool_definitions());
+    tools.extend(crate::client_tools::client_tool_definitions());
     tools
 }
 
@@ -674,6 +726,7 @@ pub fn all_tool_definitions_with_skills(skills: &crate::skills::SkillsMap) -> Ve
     tools.extend(spawn_tool_definitions());
     tools.extend(session::session_tool_definitions());
     tools.extend(web::web_tool_definitions_with_skills(skills));
+    tools.extend(crate::client_tools::client_tool_definitions());
     tools
 }
 
