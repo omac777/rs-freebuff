@@ -2,9 +2,12 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
+use std::future::Future;
+use std::sync::OnceLock;
 use std::path::Path;
 use std::time::Duration;
 
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use thiserror::Error;
 
 use crate::http_policy::{
@@ -13,7 +16,6 @@ use crate::http_policy::{
 use crate::redirect::evaluate_redirect;
 use crate::web_url::{hostname, parse_absolute};
 
-const READ_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_TEXT_BYTES: u64 = 10 * 1024 * 1024;
 const DEFAULT_TIMEOUT_SECONDS: u64 = 30;
 const DEFAULT_MAX_REDIRECTS: u32 = 10;
@@ -131,7 +133,7 @@ fn remove_file_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
-fn build_agent<E: Fn(&str) -> Option<String>>(
+fn build_agent_ureq<E: Fn(&str) -> Option<String>>(
     config: &ClientConfig,
     target_url: &str,
     get_env: &E,
@@ -189,39 +191,124 @@ fn build_agent<E: Fn(&str) -> Option<String>>(
     Ok(builder.build())
 }
 
-fn get_with_env<E: Fn(&str) -> Option<String>>(
+static DOWNLOAD_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+fn download_runtime() -> &'static tokio::runtime::Runtime {
+    DOWNLOAD_RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("download tokio runtime")
+    })
+}
+
+/// Run a download HTTP future from a sync caller. Callers must not hold a
+/// Tokio runtime on the current thread.
+fn block_on<F: Future>(future: F) -> F::Output {
+    download_runtime().block_on(future)
+}
+
+fn build_client<E: Fn(&str) -> Option<String>>(
+    config: &ClientConfig,
+    target_url: &str,
+    get_env: &E,
+) -> Result<reqwest::Client, DownloadError> {
+    let parsed = parse_absolute(target_url)
+        .map_err(|_| DownloadError::new(format!("Unsupported URL: {target_url}"), false, None))?;
+    let scheme = parsed.scheme().to_string();
+    let host = hostname(&parsed);
+    let no_proxy = get_env("NO_PROXY")
+        .filter(|value| !value.is_empty())
+        .or_else(|| get_env("no_proxy").filter(|value| !value.is_empty()));
+    let bypass_proxy = should_bypass_proxy(no_proxy.as_deref(), &host);
+    let proxy_url = if bypass_proxy {
+        None
+    } else {
+        proxy_url_from_env(get_env, &scheme)
+    };
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(&config.user_agent)
+        .connect_timeout(config.timeout)
+        .read_timeout(config.timeout);
+    if let Some(proxy_url) = proxy_url {
+        let proxy = parse_absolute(&proxy_url).map_err(|_| {
+            DownloadError::new(
+                format!("Unsupported proxy protocol: {proxy_url}"),
+                false,
+                Some(target_url.to_string()),
+            )
+        })?;
+        if proxy.scheme() != "http" && proxy.scheme() != "https" {
+            return Err(DownloadError::new(
+                format!("Unsupported proxy protocol: {}:", proxy.scheme()),
+                false,
+                Some(target_url.to_string()),
+            ));
+        }
+        let proxy = reqwest::Proxy::all(&proxy_url).map_err(|error| {
+            DownloadError::new(
+                format!("Proxy configuration failed: {error}"),
+                true,
+                Some(target_url.to_string()),
+            )
+        })?;
+        builder = builder.proxy(proxy);
+    }
+    builder.build().map_err(|error| {
+        DownloadError::new(
+            format!("Request failed: {error}"),
+            true,
+            Some(target_url.to_string()),
+        )
+    })
+}
+
+fn to_header_map(headers: &[(&str, &str)]) -> Result<HeaderMap, DownloadError> {
+    let mut map = HeaderMap::new();
+    for (name, value) in headers {
+        let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
+            DownloadError::new(format!("Invalid header name: {error}"), false, None)
+        })?;
+        let header_value = HeaderValue::from_str(value).map_err(|error| {
+            DownloadError::new(format!("Invalid header value: {error}"), false, None)
+        })?;
+        map.insert(header_name, header_value);
+    }
+    Ok(map)
+}
+
+async fn get_with_env_async<E: Fn(&str) -> Option<String>>(
     url: &str,
     headers: &[(&str, &str)],
     config: &ClientConfig,
     get_env: &E,
-) -> Result<(ureq::Response, String), DownloadError> {
+) -> Result<(reqwest::Response, String), DownloadError> {
     let original_url = url.to_string();
     let mut current_url = original_url.clone();
     let mut redirect_count = 0u32;
-
+    let header_map = to_header_map(headers)?;
     loop {
-        let agent = build_agent(config, &current_url, get_env)?;
-        let mut request = agent.get(&current_url);
-        for (name, value) in headers {
-            request = request.set(name, value);
-        }
-
-        let response = match request.call() {
-            Ok(response) => response,
-            Err(ureq::Error::Status(_, response)) => response,
-            Err(ureq::Error::Transport(error)) => {
-                return Err(DownloadError::new(
+        let client = build_client(config, &current_url, get_env)?;
+        let response = client
+            .get(&current_url)
+            .headers(header_map.clone())
+            .send()
+            .await
+            .map_err(|error| {
+                DownloadError::new(
                     format!("Request failed: {error}"),
                     true,
-                    Some(current_url),
-                ));
-            }
-        };
-
-        let status = response.status();
+                    Some(current_url.clone()),
+                )
+            })?;
+        let status = response.status().as_u16();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             let location = response
-                .header("location")
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
                 .map(str::to_string)
                 .ok_or_else(|| {
                     DownloadError::new(
@@ -237,7 +324,6 @@ fn get_with_env<E: Fn(&str) -> Option<String>>(
                     Some(current_url),
                 ));
             }
-
             match evaluate_redirect(&current_url, &location, Some(&original_url)) {
                 Ok(next_url) => {
                     current_url = next_url;
@@ -257,79 +343,71 @@ fn get_with_env<E: Fn(&str) -> Option<String>>(
             }
             continue;
         }
-
         return Ok((response, current_url));
     }
 }
 
-/// Fetch a small text response (registry metadata) with the same redirect
-/// and proxy policy as downloads.
-pub fn get_text<E: Fn(&str) -> Option<String>>(
+async fn read_text_limited(
+    mut response: reqwest::Response,
+    url: &str,
+) -> Result<String, DownloadError> {
+    let mut bytes: Vec<u8> = Vec::new();
+    loop {
+        let chunk = response.chunk().await.map_err(|error| {
+            DownloadError::new(
+                format!("Failed to read response: {error}"),
+                true,
+                Some(url.to_string()),
+            )
+        })?;
+        let Some(chunk) = chunk else {
+            break;
+        };
+        let remaining = (MAX_TEXT_BYTES as usize).saturating_sub(bytes.len());
+        if remaining == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Async fetch a small text response.
+pub async fn get_text_async<E: Fn(&str) -> Option<String>>(
     url: &str,
     config: &ClientConfig,
     get_env: &E,
 ) -> Result<(u16, String), DownloadError> {
-    let (response, response_url) = get_with_env(url, &[], config, get_env)?;
-    let status = response.status();
-    let mut text = String::new();
-    response
-        .into_reader()
-        .take(MAX_TEXT_BYTES)
-        .read_to_string(&mut text)
-        .map_err(|error| {
-            DownloadError::new(
-                format!("Failed to read response: {error}"),
-                true,
-                Some(response_url),
-            )
-        })?;
+    let (response, response_url) = get_with_env_async(url, &[], config, get_env).await?;
+    let status = response.status().as_u16();
+    let text = read_text_limited(response, &response_url).await?;
     Ok((status, text))
 }
 
-/// POST a JSON body and read a small text response (login endpoints).
-pub fn post_json<E: Fn(&str) -> Option<String>>(
+/// Async POST a JSON body and read a small text response.
+pub async fn post_json_async<E: Fn(&str) -> Option<String>>(
     url: &str,
     body: &serde_json::Value,
     config: &ClientConfig,
     get_env: &E,
 ) -> Result<(u16, String), DownloadError> {
-    let agent = build_agent(config, url, get_env)?;
-    let payload = body.to_string();
-    let response = match agent
+    let client = build_client(config, url, get_env)?;
+    let response = client
         .post(url)
-        .set("content-type", "application/json")
-        .send_string(&payload)
-    {
-        Ok(response) => response,
-        Err(ureq::Error::Status(_, response)) => response,
-        Err(ureq::Error::Transport(error)) => {
-            return Err(DownloadError::new(
-                format!("Request failed: {error}"),
-                true,
-                Some(url.to_string()),
-            ));
-        }
-    };
-    let status = response.status();
-    let mut text = String::new();
-    response
-        .into_reader()
-        .take(MAX_TEXT_BYTES)
-        .read_to_string(&mut text)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body.to_string())
+        .send()
+        .await
         .map_err(|error| {
-            DownloadError::new(
-                format!("Failed to read response: {error}"),
-                true,
-                Some(url.to_string()),
-            )
+            DownloadError::new(format!("Request failed: {error}"), true, Some(url.to_string()))
         })?;
+    let status = response.status().as_u16();
+    let text = read_text_limited(response, url).await?;
     Ok((status, text))
 }
 
-/// Send an authenticated JSON request without following redirects. Used by
-/// the account setup-import endpoints. A 3xx response is returned as its
-/// status so callers treat it as a failure, matching `redirect: 'error'`.
-pub fn api_json_request<E: Fn(&str) -> Option<String>>(
+/// Async authenticated JSON request without redirects.
+pub async fn api_json_request_async<E: Fn(&str) -> Option<String>>(
     method: &str,
     url: &str,
     body: Option<&serde_json::Value>,
@@ -337,11 +415,11 @@ pub fn api_json_request<E: Fn(&str) -> Option<String>>(
     config: &ClientConfig,
     get_env: &E,
 ) -> Result<(u16, String), DownloadError> {
-    let agent = build_agent(config, url, get_env)?;
-    let mut request = match method {
-        "GET" => agent.get(url),
-        "PUT" => agent.put(url),
-        "POST" => agent.post(url),
+    let client = build_client(config, url, get_env)?;
+    let method_value = match method {
+        "GET" => reqwest::Method::GET,
+        "PUT" => reqwest::Method::PUT,
+        "POST" => reqwest::Method::POST,
         _ => {
             return Err(DownloadError::new(
                 format!("Unsupported method: {method}"),
@@ -350,43 +428,23 @@ pub fn api_json_request<E: Fn(&str) -> Option<String>>(
             ));
         }
     };
-    request = request
-        .set("authorization", &format!("Bearer {token}"))
-        .set("content-type", "application/json");
-    let result = match body {
-        Some(body) => request.send_string(&body.to_string()),
-        None => request.call(),
-    };
-    let response = match result {
-        Ok(response) => response,
-        Err(ureq::Error::Status(_, response)) => response,
-        Err(ureq::Error::Transport(error)) => {
-            return Err(DownloadError::new(
-                format!("Request failed: {error}"),
-                true,
-                Some(url.to_string()),
-            ));
-        }
-    };
-    let status = response.status();
-    let mut text = String::new();
-    response
-        .into_reader()
-        .take(MAX_TEXT_BYTES)
-        .read_to_string(&mut text)
-        .map_err(|error| {
-            DownloadError::new(
-                format!("Failed to read response: {error}"),
-                true,
-                Some(url.to_string()),
-            )
-        })?;
+    let mut request = client
+        .request(method_value, url)
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(reqwest::header::CONTENT_TYPE, "application/json");
+    if let Some(body) = body {
+        request = request.body(body.to_string());
+    }
+    let response = request.send().await.map_err(|error| {
+        DownloadError::new(format!("Request failed: {error}"), true, Some(url.to_string()))
+    })?;
+    let status = response.status().as_u16();
+    let text = read_text_limited(response, url).await?;
     Ok((status, text))
 }
 
-/// POST a JSON body to the Codebuff web API. Sends both auth headers and
-/// never follows redirects, matching `/api/v1/*` calls.
-pub fn web_api_post(
+/// Async POST JSON to the Codebuff web API with both auth headers.
+pub async fn web_api_post_async(
     url: &str,
     body: &serde_json::Value,
     api_key: &str,
@@ -400,38 +458,75 @@ pub fn web_api_post(
         ..ClientConfig::default()
     };
     let env = |key: &str| get_env(key);
-    let agent = build_agent(&config, url, &env)?;
-    let response = match agent
+    let client = build_client(&config, url, &env)?;
+    let response = client
         .post(url)
-        .set("content-type", "application/json")
-        .set("authorization", &format!("Bearer {api_key}"))
-        .set("x-codebuff-api-key", api_key)
-        .send_string(&body.to_string())
-    {
-        Ok(response) => response,
-        Err(ureq::Error::Status(_, response)) => response,
-        Err(ureq::Error::Transport(error)) => {
-            return Err(DownloadError::new(
-                format!("Request failed: {error}"),
-                true,
-                Some(url.to_string()),
-            ));
-        }
-    };
-    let status = response.status();
-    let mut text = String::new();
-    response
-        .into_reader()
-        .take(MAX_TEXT_BYTES)
-        .read_to_string(&mut text)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {api_key}"))
+        .header("x-codebuff-api-key", api_key)
+        .body(body.to_string())
+        .send()
+        .await
         .map_err(|error| {
-            DownloadError::new(
-                format!("Failed to read response: {error}"),
-                true,
-                Some(url.to_string()),
-            )
+            DownloadError::new(format!("Request failed: {error}"), true, Some(url.to_string()))
         })?;
+    let status = response.status().as_u16();
+    let text = read_text_limited(response, url).await?;
     Ok((status, text))
+}
+
+/// Fetch a small text response (registry metadata) with the same redirect
+/// and proxy policy as downloads.
+/// Send an authenticated JSON request without following redirects. Used by
+/// the account setup-import endpoints. A 3xx response is returned as its
+/// status so callers treat it as a failure, matching `redirect: 'error'`.
+/// POST a JSON body to the Codebuff web API. Sends both auth headers and
+/// never follows redirects, matching `/api/v1/*` calls.
+/// Fetch a small text response (registry metadata) with the same redirect
+/// and proxy policy as downloads.
+pub fn get_text<E: Fn(&str) -> Option<String>>(
+    url: &str,
+    config: &ClientConfig,
+    get_env: &E,
+) -> Result<(u16, String), DownloadError> {
+    block_on(get_text_async(url, config, get_env))
+}
+
+/// POST a JSON body and read a small text response (login endpoints).
+pub fn post_json<E: Fn(&str) -> Option<String>>(
+    url: &str,
+    body: &serde_json::Value,
+    config: &ClientConfig,
+    get_env: &E,
+) -> Result<(u16, String), DownloadError> {
+    block_on(post_json_async(url, body, config, get_env))
+}
+
+/// Send an authenticated JSON request without following redirects.
+pub fn api_json_request<E: Fn(&str) -> Option<String>>(
+    method: &str,
+    url: &str,
+    body: Option<&serde_json::Value>,
+    token: &str,
+    config: &ClientConfig,
+    get_env: &E,
+) -> Result<(u16, String), DownloadError> {
+    block_on(api_json_request_async(method, url, body, token, config, get_env))
+}
+
+/// POST a JSON body to the Codebuff web API. Sends both auth headers and
+/// never follows redirects, matching `/api/v1/*` calls.
+pub fn web_api_post(
+    url: &str,
+    body: &serde_json::Value,
+    api_key: &str,
+    timeout: Duration,
+    user_agent: &str,
+    get_env: &dyn Fn(&str) -> Option<String>,
+) -> Result<(u16, String), DownloadError> {
+    block_on(web_api_post_async(
+        url, body, api_key, timeout, user_agent, get_env,
+    ))
 }
 
 /// One streaming API response: status plus an unbuffered body reader.
@@ -451,7 +546,7 @@ pub fn api_stream_request<E: Fn(&str) -> Option<String>>(
     config: &ClientConfig,
     get_env: &E,
 ) -> Result<ApiStreamResponse, DownloadError> {
-    let agent = build_agent(config, url, get_env)?;
+    let agent = build_agent_ureq(config, url, get_env)?;
     let mut request = agent
         .post(url)
         .set("authorization", &format!("Bearer {token}"))
@@ -480,8 +575,8 @@ pub fn api_stream_request<E: Fn(&str) -> Option<String>>(
 }
 
 /// Download `url` into `destination`, resuming a saved partial file when the
-/// server supports Range requests.
-pub fn download_file<E, F>(
+/// server supports Range requests. Async version built on `reqwest`.
+pub async fn download_file_async<E, F>(
     url: &str,
     destination: &Path,
     config: &ClientConfig,
@@ -513,9 +608,14 @@ where
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
 
-    let (response, response_url) = get_with_env(url, &header_refs, config, get_env)?;
-    let status = response.status();
-    let content_range = response.header("content-range").and_then(parse_content_range);
+    let (mut response, response_url) =
+        get_with_env_async(url, &header_refs, config, get_env).await?;
+    let status = response.status().as_u16();
+    let content_range = response
+        .headers()
+        .get("content-range")
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_content_range);
 
     if status == 416 && content_range.map(|range| range.total) == Some(resumed_from) {
         return Ok(DownloadResult {
@@ -583,11 +683,11 @@ where
             append = true;
         }
         200 => {
-            // The server may ignore Range. Restart safely instead of appending
-            // a complete response to the existing partial archive.
             resumed_from = 0;
             total_bytes = response
-                .header("content-length")
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.parse::<u64>().ok());
         }
         other => {
@@ -613,14 +713,11 @@ where
             )
         })?;
 
-    let mut reader = response.into_reader();
-    let mut buffer = [0u8; READ_BUFFER_BYTES];
     let mut downloaded_bytes = resumed_from;
 
     loop {
-        let read = match reader.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(read) => read,
+        let chunk = match response.chunk().await {
+            Ok(chunk) => chunk,
             Err(error) => {
                 let size = file_size(destination).unwrap_or(0);
                 return Err(DownloadError {
@@ -634,16 +731,17 @@ where
                 });
             }
         };
-
-        if let Err(error) = file.write_all(&buffer[..read]) {
+        let Some(chunk) = chunk else {
+            break;
+        };
+        if let Err(error) = file.write_all(&chunk) {
             return Err(DownloadError::new(
                 format!("Failed to write download file: {error}"),
                 false,
                 Some(response_url),
             ));
         }
-
-        downloaded_bytes += read as u64;
+        downloaded_bytes += chunk.len() as u64;
         on_progress(Progress {
             downloaded_bytes,
             total_bytes,
@@ -703,8 +801,29 @@ where
     })
 }
 
-/// Run `operation` until it succeeds or stops being retryable, with
-/// exponential backoff between attempts.
+/// Sync wrapper around [`download_file_async`] for existing callers.
+pub fn download_file<E, F>(
+    url: &str,
+    destination: &Path,
+    config: &ClientConfig,
+    headers: &[(&str, &str)],
+    get_env: &E,
+    on_progress: F,
+) -> Result<DownloadResult, DownloadError>
+where
+    E: Fn(&str) -> Option<String>,
+    F: FnMut(Progress),
+{
+    block_on(download_file_async(
+        url,
+        destination,
+        config,
+        headers,
+        get_env,
+        on_progress,
+    ))
+}
+
 pub fn with_retries<T>(
     max_attempts: u32,
     base_delay: Duration,
@@ -786,7 +905,7 @@ mod tests {
             "HTTPS_PROXY" => Some("ftp://proxy.example".to_string()),
             _ => None,
         };
-        let error = build_agent(&config, "https://codebuff.com/file", &env)
+        let error = build_client(&config, "https://codebuff.com/file", &env)
             .expect_err("unsupported proxy must fail");
         assert_eq!(error.message, "Unsupported proxy protocol: ftp:");
     }
@@ -799,7 +918,7 @@ mod tests {
             "NO_PROXY" => Some("codebuff.com".to_string()),
             _ => None,
         };
-        assert!(build_agent(&config, "https://codebuff.com/file", &env).is_ok());
+        assert!(build_client(&config, "https://codebuff.com/file", &env).is_ok());
     }
 
     #[test]
