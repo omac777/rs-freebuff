@@ -6,6 +6,7 @@ pub mod code_search;
 pub mod edit;
 pub mod files;
 pub mod ignore;
+pub mod lookup;
 pub mod paths;
 pub mod propose;
 pub mod read_url;
@@ -21,6 +22,7 @@ use std::sync::Mutex;
 
 use serde_json::{Map, Value, json};
 
+use crate::agent_registry::AgentTemplateRegistry;
 use crate::agent_state::AgentState;
 use crate::agent_stream::FunctionTool;
 use crate::project_file_tree::FileTreeContext;
@@ -58,6 +60,7 @@ pub struct ToolExecutor {
     pub windowed_file_reads: bool,
     pub file_context: FileTreeContext,
     pub run_id: String,
+    pub agent_registry: AgentTemplateRegistry,
     proposed: Mutex<propose::ProposedContentStore>,
 }
 
@@ -68,6 +71,7 @@ impl ToolExecutor {
             windowed_file_reads: false,
             file_context: FileTreeContext::default(),
             run_id: "run".to_string(),
+            agent_registry: AgentTemplateRegistry::from_process_env(),
             proposed: Mutex::new(propose::ProposedContentStore::default()),
         }
     }
@@ -84,6 +88,11 @@ impl ToolExecutor {
 
     pub fn with_run_id(mut self, run_id: impl Into<String>) -> Self {
         self.run_id = run_id.into();
+        self
+    }
+
+    pub fn with_agent_registry(mut self, agent_registry: AgentTemplateRegistry) -> Self {
+        self.agent_registry = agent_registry;
         self
     }
 
@@ -120,6 +129,7 @@ impl ToolExecutor {
                 let mut store = self.proposed.lock().unwrap_or_else(|e| e.into_inner());
                 propose::propose_str_replace(&mut store, &self.run_id, &self.project_root, input)
             }
+            "lookup_agent_info" => lookup::lookup_agent_info(&self.agent_registry, input),
             _ => Err(ToolError::new(format!("Unknown tool: {name}"))),
         }
     }
@@ -508,6 +518,17 @@ pub fn tool_definitions() -> Vec<FunctionTool> {
                         "description": "Maximum token budget for the subtree blob; the tree will be truncated to fit within this budget by first dropping file variables and then removing the most-nested files and directories."
                     }
                 }
+            }),
+        ),
+        FunctionTool::new(
+            "lookup_agent_info",
+            lookup::LOOKUP_AGENT_INFO_DESCRIPTION,
+            json!({
+                "type": "object",
+                "properties": {
+                    "agentId": {"type": "string", "description": "Agent ID (short local or full published format)"}
+                },
+                "required": ["agentId"]
             }),
         ),
         FunctionTool::new(
