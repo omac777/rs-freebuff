@@ -75,6 +75,12 @@ pub struct AgentState {
     /// Stored cut tool outputs, newest last, keyed by tool call id.
     pub tool_outputs: Vec<(String, BTreeMap<String, String>)>,
     pub subgoals: BTreeMap<String, Subgoal>,
+    pub run_id: Option<String>,
+    pub ancestor_run_ids: Vec<String>,
+    pub subagents: Vec<String>,
+    pub child_run_ids: Vec<String>,
+    pub system_prompt: String,
+    pub tool_definitions: BTreeMap<String, Value>,
     pub context_token_baseline: Option<ContextTokenBaseline>,
     pub context_token_count: u64,
     pub steps_remaining: Option<u32>,

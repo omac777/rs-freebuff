@@ -11,6 +11,7 @@ pub mod paths;
 pub mod propose;
 pub mod read_url;
 pub mod session;
+pub mod spawn_agent_utils;
 pub mod subtree;
 pub mod terminal;
 pub mod text;
@@ -21,6 +22,51 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use serde_json::{Map, Value, json};
+
+/// All native tool names, matching `toolNames` in
+/// `common/src/tools/constants.ts`.
+pub const NATIVE_TOOL_NAMES: [&str; 40] = [
+    "apply_patch",
+    "add_subgoal",
+    "add_message",
+    "ask_user",
+    "browser_logs",
+    "code_search",
+    "cloud_plan_ready",
+    "create_plan",
+    "end_turn",
+    "find_files",
+    "generate_image",
+    "glob",
+    "gravity_index",
+    "list_directory",
+    "lookup_agent_info",
+    "propose_str_replace",
+    "propose_write_file",
+    "read_docs",
+    "read_files",
+    "read_subtree",
+    "read_tool_output",
+    "read_url",
+    "render_ui",
+    "report_project_profile",
+    "report_task_check",
+    "run_file_change_hooks",
+    "run_terminal_command",
+    "set_messages",
+    "set_output",
+    "skill",
+    "spawn_agents",
+    "spawn_agent_inline",
+    "str_replace",
+    "suggest_followups",
+    "task_completed",
+    "think_deeply",
+    "update_subgoal",
+    "web_search",
+    "write_file",
+    "write_todos",
+];
 
 use crate::agent_registry::AgentTemplateRegistry;
 use crate::agent_state::AgentState;
