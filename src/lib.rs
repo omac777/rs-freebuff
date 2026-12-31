@@ -45,6 +45,8 @@ pub mod freebuff_session_response;
 pub mod freebuff_premium_reset;
 pub mod freebuff_hours;
 pub mod freebuff_admission;
+pub mod freebuff_poll_backoff;
+pub mod freebuff_session_store;
 pub mod freebuff_session_relaunch;
 pub mod terminal_safe_text;
 pub mod model_request;
