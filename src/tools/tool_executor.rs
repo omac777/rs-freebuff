@@ -14,9 +14,12 @@ use crate::json_schema::validate;
 use crate::prompt_format::{get_agent_short_name, get_agent_tool_name};
 use crate::token_counter::bound_tool_result;
 
+pub use super::gravity_index_cta::resolve_gravity_index_link as resolve_gravity_link;
+
 use super::call::{
     RawToolCall, ToolCall, ToolCallError, parse_raw_tool_call, unavailable_tool_message,
 };
+use super::gravity_index_cta::resolve_gravity_index_link;
 use super::spawn_agent_utils::{get_matching_spawn, root_only_spawn_refusal};
 use super::web::WebToolContext;
 use super::{ToolError, ToolExecutor, ToolOutputPart, all_tool_definitions};
@@ -289,6 +292,54 @@ pub fn execute_tool_call(
                     on_event(ToolEvent::Error(message));
                     effective_input["agents"] = Value::Array(valid);
                 }
+            }
+        }
+    }
+
+    // render_ui is consumed from the streamed tool-call input, so a trusted
+    // gravity_index reference is resolved before any client sees the call.
+    if tool_name == "render_ui"
+        && let Some(link) = effective_input
+            .get("widget")
+            .and_then(|widget| widget.get("link"))
+            .cloned()
+        && !link.is_string()
+    {
+        match resolve_gravity_index_link(&link, &state.message_history) {
+            Ok(resolved) => {
+                let Some(widget) = effective_input
+                    .get_mut("widget")
+                    .and_then(Value::as_object_mut)
+                else {
+                    on_event(ToolEvent::Error(
+                        "Invalid Gravity button reference: widget must be an object.".to_string(),
+                    ));
+                    return ToolExecutionOutcome::empty();
+                };
+                widget.insert("link".to_string(), Value::String(resolved.url));
+                if let Some(search_id) = link.get("search_id").cloned() {
+                    widget.insert("gravity_search_id".to_string(), search_id);
+                }
+                if let Some(service) = resolved.service {
+                    let mut service_object = Map::new();
+                    service_object.insert("name".to_string(), Value::String(service.name));
+                    if let Some(description) = service.description {
+                        service_object.insert(
+                            "description".to_string(),
+                            Value::String(description),
+                        );
+                    }
+                    widget.insert(
+                        "gravity_service".to_string(),
+                        Value::Object(service_object),
+                    );
+                }
+            }
+            Err(error) => {
+                on_event(ToolEvent::Error(format!(
+                    "Invalid Gravity button reference: {error}"
+                )));
+                return ToolExecutionOutcome::empty();
             }
         }
     }

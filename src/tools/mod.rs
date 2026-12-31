@@ -5,6 +5,7 @@ pub mod call;
 pub mod code_search;
 pub mod edit;
 pub mod files;
+pub mod gravity_index_cta;
 pub mod ignore;
 pub mod lookup;
 pub mod paths;
