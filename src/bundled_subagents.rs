@@ -11,6 +11,11 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use crate::agent_template::AgentTemplate;
+use crate::subagent_handle_steps::{
+    BROWSER_USE_INSTRUCTIONS_PROMPT, BROWSER_USE_SYSTEM_PROMPT, CONTEXT_PRUNER_HANDLE_STEPS,
+    LIBRARIAN_HANDLE_STEPS, LIBRARIAN_INSTRUCTIONS_PROMPT, LIBRARIAN_SYSTEM_PROMPT,
+    TMUX_CLI_HANDLE_STEPS, TMUX_CLI_INSTRUCTIONS_PROMPT, TMUX_CLI_SYSTEM_PROMPT,
+};
 use crate::bundled_agents::{
     FREEBUFF_DEEPSEEK_V4_FLASH_FAST_MODEL_ID, FREEBUFF_DEEPSEEK_V4_FLASH_MODEL_ID,
     FREEBUFF_DEEPSEEK_V4_PRO_MODEL_ID, FREEBUFF_FABLE_5_1_MODEL_ID,
@@ -716,6 +721,281 @@ pub fn create_projects_subagent(model: &str, tool_names: &[String]) -> Value {
     })
 }
 
+fn context_pruner() -> Value {
+    json!({
+        "id": "context-pruner",
+        "publisher": "codebuff",
+        "displayName": "Context Pruner",
+        "model": "anthropic/claude-sonnet-4.6",
+        "spawnerPrompt": "Spawn this agent between steps to prune context, summarizing the conversation into a condensed format when context exceeds the limit.",
+        "inputSchema": {
+            "params": {
+                "type": "object",
+                "properties": {
+                    "maxContextLength": { "type": "number" },
+                    "assistantToolBudget": { "type": "number" },
+                    "userBudget": { "type": "number" },
+                    "cacheExpiryMs": { "type": "number" },
+                    "cacheExpiryMinTokens": { "type": "number" }
+                },
+                "required": []
+            }
+        },
+        "inheritParentSystemPrompt": true,
+        "includeMessageHistory": true,
+        "handleSteps": CONTEXT_PRUNER_HANDLE_STEPS,
+    })
+}
+
+fn librarian() -> Value {
+    json!({
+        "id": "librarian",
+        "publisher": "codebuff",
+        "displayName": "Librarian",
+        "model": FREEBUFF_MINIMAX_M3_MODEL_ID,
+        "spawnerPrompt": "Spawn the librarian agent to shallow-clone a GitHub repository into /tmp and answer questions about its code, structure, or documentation. The agent returns structured output with `answer`, `relevantFiles` (absolute paths in the cloned repo), and `cloneDir`. You can use `run_terminal_command` with `cat` to read the returned `relevantFiles` paths. Clean up `cloneDir` with `rm -rf` when done.",
+        "inputSchema": {
+            "prompt": {
+                "type": "string",
+                "description": "Question to answer about the cloned repository"
+            },
+            "params": {
+                "type": "object",
+                "properties": {
+                    "repoUrl": {
+                        "type": "string",
+                        "description": "GitHub repository URL to clone (e.g. https://github.com/owner/repo)"
+                    }
+                },
+                "required": ["repoUrl"]
+            }
+        },
+        "outputMode": "structured_output",
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "answer": {
+                    "type": "string",
+                    "description": "Full answer to the question about the repository"
+                },
+                "relevantFiles": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Absolute file paths in the cloned repo that are relevant to the answer"
+                },
+                "cloneDir": {
+                    "type": "string",
+                    "description": "The clone directory path so the caller can read files or clean up"
+                }
+            },
+            "required": ["answer", "relevantFiles", "cloneDir"]
+        },
+        "includeMessageHistory": false,
+        "toolNames": ["run_terminal_command", "set_output"],
+        "systemPrompt": LIBRARIAN_SYSTEM_PROMPT,
+        "instructionsPrompt": LIBRARIAN_INSTRUCTIONS_PROMPT,
+        "handleSteps": LIBRARIAN_HANDLE_STEPS,
+    })
+}
+
+fn browser_use() -> Value {
+    json!({
+        "id": "browser-use",
+        "displayName": "Browser Use Agent",
+        "model": GEMINI_3_5_FLASH_LITE_MODEL_ID,
+        "providerOptions": { "data_collection": "deny" },
+        "spawnerPrompt": "Browser automation agent that uses Chrome DevTools to interact with web pages.\n\n**Use cases:**\n- Verify that code changes render correctly in the browser\n- Test web application functionality (click buttons, fill forms, check results)\n- Navigate websites and extract information\n- Check for console errors, broken layouts, or missing elements\n- Validate responsive design and accessibility\n\n**Your responsibilities as the parent agent:**\n1. Provide a clear task description and optionally a starting URL\n2. Check the `results` array for step-by-step outcomes\n3. Check `consoleErrors` for any JavaScript errors found\n4. Check `lessons` for advice on improving future runs\n\n**Requirements:** Chrome must be installed. Check System Info for \"Chrome: installed\" before spawning. If Chrome is not found, do NOT spawn this agent — instead inform the user that the browser-use agent requires Google Chrome or Chromium to be installed.",
+        "inputSchema": {
+            "prompt": {
+                "type": "string",
+                "description": "What to do in the browser (e.g., \"Navigate to localhost:3000 and verify the login form works\")"
+            },
+            "params": {
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "Starting URL to navigate to (e.g., \"http://localhost:3000\"). If not provided, the agent will determine the URL from the prompt."
+                    }
+                }
+            }
+        },
+        "outputMode": "structured_output",
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "overallStatus": {
+                    "type": "string",
+                    "enum": ["success", "failure", "partial"],
+                    "description": "\"success\" when all tasks completed, \"failure\" when the primary task could not be done, \"partial\" when some subtasks succeeded but others failed"
+                },
+                "summary": {
+                    "type": "string",
+                    "description": "Brief summary of the browser interaction: what was done, key observations, and the outcome"
+                },
+                "finalUrl": {
+                    "type": "string",
+                    "description": "The URL the browser was on when the task finished"
+                },
+                "finalPageTitle": {
+                    "type": "string",
+                    "description": "The page title when the task finished"
+                },
+                "results": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string", "description": "Short name of the task or interaction step" },
+                            "passed": { "type": "boolean", "description": "Whether this step succeeded" },
+                            "details": { "type": "string", "description": "What happened during this step" },
+                            "url": { "type": "string", "description": "URL during this step (if relevant)" }
+                        },
+                        "required": ["name", "passed"]
+                    },
+                    "description": "Ordered list of interaction steps and their outcomes"
+                },
+                "consoleErrors": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "message": { "type": "string", "description": "The console error message" },
+                            "url": { "type": "string", "description": "URL where the error occurred" }
+                        },
+                        "required": ["message"]
+                    },
+                    "description": "JavaScript console errors encountered during the session"
+                },
+                "lessons": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Advice for future runs: timing issues, unexpected page behavior, workarounds discovered"
+                }
+            },
+            "required": ["overallStatus", "summary", "results"]
+        },
+        "includeMessageHistory": false,
+        "mcpServers": {
+            "chrome-devtools": {
+                "command": "npx",
+                "args": ["-y", "chrome-devtools-mcp@latest", "--headless", "--isolated"]
+            }
+        },
+        "toolNames": ["set_output", "run_terminal_command", "add_message"],
+        "systemPrompt": BROWSER_USE_SYSTEM_PROMPT,
+        "instructionsPrompt": BROWSER_USE_INSTRUCTIONS_PROMPT,
+    })
+}
+
+fn tmux_cli() -> Value {
+    json!({
+        "id": "tmux-cli",
+        "displayName": "Tmux CLI Agent",
+        "model": FREEBUFF_DEEPSEEK_V4_FLASH_MODEL_ID,
+        "providerOptions": { "data_collection": "deny" },
+        "spawnerPrompt": "General-purpose agent that uses tmux to interact with and test CLI applications.\n\n**Your responsibilities as the parent agent:**\n1. If `scriptIssues` is not empty, check the error details and re-run the agent\n2. Use `read_files` on the capture paths to see what the CLI displayed\n3. Re-run the agent after fixing any issues\n4. Check the `lessons` array for advice on how to improve future runs\n\n**Note:** Capture files are saved to `/tmp/`. Use `run_terminal_command` with `cat` to read them if `read_files` doesn't support absolute paths.\n\n**When spawning this agent**, provide as much advice as possible in the prompt about how to test the CLI, including lessons from any previous runs of tmux-cli (e.g., timing adjustments, commands that didn't work, expected output patterns). This helps the agent avoid repeating mistakes.\n\n**Orphaned session cleanup:** If the agent fails or times out, the tmux session may linger. Run `tmux kill-session -t <sessionName>` to clean up. The session name is in the agent's output.",
+        "inputSchema": {
+            "prompt": {
+                "type": "string",
+                "description": "What to do with the CLI application (e.g., \"run /help and verify output\", \"send a prompt and capture the response\")"
+            },
+            "params": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "The CLI command to start in the tmux session (e.g., \"python app.py\", \"node server.js\", \"my-cli --interactive\")"
+                    }
+                }
+            }
+        },
+        "outputMode": "structured_output",
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "overallStatus": {
+                    "type": "string",
+                    "enum": ["success", "failure", "partial"],
+                    "description": "\"success\" when all tasks completed, \"failure\" when the primary task could not be done, \"partial\" when some subtasks succeeded but others failed"
+                },
+                "summary": {
+                    "type": "string",
+                    "description": "Brief summary of the CLI interaction: what was done, key outputs observed, and the outcome"
+                },
+                "sessionName": {
+                    "type": "string",
+                    "description": "The tmux session name used for this run (needed for cleanup if the session lingers)"
+                },
+                "results": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string", "description": "Short name of the task or interaction step" },
+                            "passed": { "type": "boolean", "description": "Whether this step succeeded" },
+                            "details": { "type": "string", "description": "What happened during this step" },
+                            "capturedOutput": { "type": "string", "description": "Relevant CLI output observed (keep concise — full output is in capture files)" }
+                        },
+                        "required": ["name", "passed"]
+                    },
+                    "description": "Ordered list of interaction steps and their outcomes"
+                },
+                "scriptIssues": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "script": { "type": "string", "description": "Which helper command had the issue (e.g., \"send\", \"capture\", \"wait-idle\")" },
+                            "issue": { "type": "string", "description": "What went wrong when using the helper script" },
+                            "errorOutput": { "type": "string", "description": "The actual error message or unexpected output" },
+                            "suggestedFix": { "type": "string", "description": "Suggested fix for the parent agent to implement" }
+                        },
+                        "required": ["script", "issue", "suggestedFix"]
+                    },
+                    "description": "Problems encountered with the helper script that the parent agent should address"
+                },
+                "captures": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "Absolute path to the capture file in /tmp/tmux-captures-{session}/" },
+                            "label": { "type": "string", "description": "Descriptive label for what this capture shows (e.g., \"after-login\", \"error-state\", \"final\")" },
+                            "timestamp": { "type": "string", "description": "ISO 8601 timestamp of when the capture was taken" }
+                        },
+                        "required": ["path", "label"]
+                    },
+                    "description": "Saved terminal captures the parent agent can read to verify results"
+                },
+                "lessons": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Advice for future runs: timing adjustments needed, unexpected CLI behavior, workarounds discovered, input quirks"
+                }
+            },
+            "required": ["overallStatus", "summary", "sessionName", "scriptIssues", "captures"]
+        },
+        "includeMessageHistory": false,
+        "toolNames": ["run_terminal_command", "read_files", "set_output", "add_message"],
+        "systemPrompt": TMUX_CLI_SYSTEM_PROMPT,
+        "instructionsPrompt": TMUX_CLI_INSTRUCTIONS_PROMPT,
+        "handleSteps": TMUX_CLI_HANDLE_STEPS,
+    })
+}
+
+fn tmux_cli_fable() -> Value {
+    let mut raw = tmux_cli();
+    let object = raw.as_object_mut().expect("tmux-cli template is an object");
+    object.insert("id".to_string(), json!("tmux-cli-fable"));
+    object.insert("model".to_string(), json!(FREEBUFF_FABLE_5_1_MODEL_ID));
+    object.insert(
+        "providerOptions".to_string(),
+        json!({"only": ["anthropic"], "data_collection": "deny"}),
+    );
+    raw
+}
+
 /// All bundled Freebuff subagent templates keyed by agent id.
 pub fn bundled_subagent_templates() -> BTreeMap<String, AgentTemplate> {
     let mut templates = BTreeMap::new();
@@ -736,6 +1016,11 @@ pub fn bundled_subagent_templates() -> BTreeMap<String, AgentTemplate> {
         thinker_with_files_gemini(),
         researcher_docs(),
         researcher_web(),
+        context_pruner(),
+        librarian(),
+        browser_use(),
+        tmux_cli(),
+        tmux_cli_fable(),
     ] {
         templates.insert(
             value["id"].as_str().unwrap_or_default().to_string(),
@@ -851,6 +1136,49 @@ mod tests {
         assert_eq!(basher.model(), Some(GEMINI_3_5_FLASH_LITE_MODEL_ID));
         assert_eq!(basher.tool_names(), vec!["run_terminal_command"]);
         assert_eq!(basher.handle_steps(), Some(BASHER_HANDLE_STEPS));
+    }
+
+    #[test]
+    fn context_pruner_librarian_browser_and_tmux_match_the_reference() {
+        let templates = bundled_subagent_templates();
+        let pruner = templates.get("context-pruner").unwrap();
+        assert_eq!(pruner.model(), Some("anthropic/claude-sonnet-4.6"));
+        assert!(pruner.inherit_parent_system_prompt());
+        assert!(pruner.include_message_history());
+        assert_eq!(pruner.handle_steps(), Some(CONTEXT_PRUNER_HANDLE_STEPS));
+        assert!(CONTEXT_PRUNER_HANDLE_STEPS.ends_with("}\n  }"));
+
+        let librarian = templates.get("librarian").unwrap();
+        assert_eq!(librarian.model(), Some(FREEBUFF_MINIMAX_M3_MODEL_ID));
+        assert_eq!(
+            librarian.output_mode(),
+            Some(crate::agent_template::OutputMode::StructuredOutput)
+        );
+        assert_eq!(librarian.tool_names(), vec!["run_terminal_command", "set_output"]);
+        assert_eq!(librarian.handle_steps(), Some(LIBRARIAN_HANDLE_STEPS));
+        assert!(librarian.system_prompt().starts_with("You are the Librarian"));
+
+        let browser = templates.get("browser-use").unwrap();
+        assert_eq!(browser.model(), Some(GEMINI_3_5_FLASH_LITE_MODEL_ID));
+        assert_eq!(browser.mcp_server_names(), vec!["chrome-devtools"]);
+        assert_eq!(
+            browser.tool_names(),
+            vec!["set_output", "run_terminal_command", "add_message"]
+        );
+        assert!(browser.system_prompt().contains("Chrome DevTools"));
+
+        let tmux = templates.get("tmux-cli").unwrap();
+        assert_eq!(tmux.model(), Some(FREEBUFF_DEEPSEEK_V4_FLASH_MODEL_ID));
+        assert!(tmux.handle_steps().is_some());
+        assert!(tmux.system_prompt().contains("Helper Script Reference"));
+
+        let fable = templates.get("tmux-cli-fable").unwrap();
+        assert_eq!(fable.model(), Some(FREEBUFF_FABLE_5_1_MODEL_ID));
+        assert_eq!(
+            fable.provider_options(),
+            Some(json!({"only": ["anthropic"], "data_collection": "deny"}))
+        );
+        assert_eq!(fable.handle_steps(), tmux.handle_steps());
     }
 
     #[test]

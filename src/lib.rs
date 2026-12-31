@@ -17,6 +17,7 @@ pub mod args;
 pub mod bundled_agents;
 pub mod bundled_base2;
 pub mod bundled_subagents;
+pub mod subagent_handle_steps;
 pub mod cache_debug;
 pub mod free_agents;
 pub mod mcp;
