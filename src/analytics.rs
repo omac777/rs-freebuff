@@ -94,11 +94,16 @@ impl std::fmt::Debug for AnalyticsDeps {
 }
 
 fn default_client_factory(
-    _api_key: &str,
-    _host: &str,
+    api_key: &str,
+    host: &str,
     _enable_exception_autocapture: bool,
 ) -> Result<Arc<dyn AnalyticsClient>, String> {
-    Err("native PostHog transport is not configured".to_string())
+    if api_key.is_empty() || host.is_empty() {
+        return Err("PostHog API key or host is empty".to_string());
+    }
+    Ok(Arc::new(crate::posthog_client::PostHogClient::new(
+        api_key, host,
+    )))
 }
 
 fn default_enqueue(record: LogRecord) {
