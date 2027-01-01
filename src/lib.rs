@@ -180,6 +180,7 @@ pub mod sponsored_run_failure;
 pub mod sponsored_run_friction;
 pub mod sponsored_run_funnel_builder;
 pub mod sponsored_run_funnel_metadata;
+pub mod sponsored_run_outcomes;
 pub mod sponsored_run_spec;
 pub mod sponsored_run_summary;
 pub mod sponsored_run_token;
