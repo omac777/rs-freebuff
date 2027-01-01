@@ -84,6 +84,7 @@ pub mod ai_message_id;
 pub mod project_picker;
 pub mod yield_to_event_loop;
 pub mod git;
+pub mod sponsored_acceptance_criteria;
 pub mod sponsored_brief;
 pub mod sponsored_proposal_state;
 pub mod ad_client_identity;
