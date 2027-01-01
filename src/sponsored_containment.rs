@@ -3,10 +3,12 @@
 //! `sdk/src/tools/sponsored-linux-runtime.ts`.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
+use crate::sponsored_linux_seccomp::sponsored_seccomp_filter;
 use crate::sponsored_local_execution::{
     SponsoredLocalContainment, sponsored_local_containment,
 };
@@ -29,6 +31,12 @@ const LINUX_NAMESPACE_ARGS: &[&str] = &[
     "--share-net",
     "--new-session",
 ];
+const SECCOMP_FD: i32 = 3;
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn dup2(oldfd: i32, newfd: i32) -> i32;
+}
 
 fn is_nix_store_path(value: &str) -> bool {
     value.starts_with("/nix/store/")
@@ -87,8 +95,46 @@ fn windows_powershell_path() -> String {
 }
 
 fn probe_linux_bwrap(bwrap: &str) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::process::CommandExt;
+
+    let Some(arch) = crate::sponsored_linux_seccomp::arch_key() else {
+        return false;
+    };
+    let Some(filter) = sponsored_seccomp_filter(arch) else {
+        return false;
+    };
+    let path = std::env::temp_dir().join(format!(
+        "freebuff-seccomp-{}-{}",
+        std::process::id(),
+        Duration::from_secs(0).as_nanos()
+    ));
+    let path = path.with_file_name(format!(
+        "fill-{}.filter",
+        uuid::Uuid::new_v4()
+    ));
+    if std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .and_then(|mut file| file.write_all(&filter))
+        .is_err()
+    {
+        return false;
+    }
+    let file = std::fs::OpenOptions::new().read(true).open(&path).ok();
+    let _ = std::fs::remove_file(&path);
+    let Some(file) = file else {
+        return false;
+    };
+    let raw_fd = {
+        use std::os::unix::io::AsRawFd;
+        file.as_raw_fd()
+    };
     let mut command = Command::new(bwrap);
     command.args(LINUX_NAMESPACE_ARGS);
+    command.args(["--seccomp", &SECCOMP_FD.to_string()]);
     for directory in SPONSORED_LINUX_RUNTIME_ROOTS {
         if Path::new(directory).exists() {
             command.args(["--ro-bind", directory, directory]);
@@ -108,9 +154,20 @@ fn probe_linux_bwrap(bwrap: &str) -> bool {
     command.env_clear();
     command.env("PATH", "/usr/bin:/bin");
     command.env("NODE_ENV", "production");
-    // Command::output blocks; the probe runs once and must not exceed two seconds.
-    let _ = Duration::from_secs(2);
-    command.output().is_ok_and(|output| output.status.success())
+    // SAFETY: dup2 only touches this child's descriptor table before exec.
+    unsafe {
+        command.pre_exec(move || {
+            if raw_fd != SECCOMP_FD && dup2(raw_fd, SECCOMP_FD) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let ok = command
+        .output()
+        .is_ok_and(|output| output.status.success());
+    drop(file);
+    ok
 }
 
 fn probe_darwin_sandbox() -> bool {
