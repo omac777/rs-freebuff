@@ -160,6 +160,7 @@ pub mod sponsored_cli_capability;
 pub mod sponsored_linux_seccomp;
 pub mod sponsored_linux_runtime;
 pub mod sponsored_command_refusals;
+pub mod sponsored_env_file;
 pub mod sponsored_git_probe_cache;
 pub mod cli_logger;
 pub mod log_shipper;
