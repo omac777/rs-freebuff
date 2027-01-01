@@ -153,6 +153,8 @@ pub mod log_data;
 pub mod analytics;
 pub mod exception_budget;
 pub mod posthog_client;
+pub mod sponsored_capabilities;
+pub mod sponsored_local_execution;
 pub mod cli_logger;
 pub mod log_shipper;
 pub mod fatal_crash_report;
