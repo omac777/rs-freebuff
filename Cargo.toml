@@ -23,6 +23,7 @@ globset = "0.4"
 hmac = "0.12"
 ignore = "0.4"
 httpdate = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff"] }
 keyring = "3"
 native-tls = "0.2"
 openssl = "0.10"
