@@ -5,12 +5,12 @@ language runtime. Linux and macOS/Unix only.
 
 ## Progress dashboard
 
-Updated: 2027-01-01 (slice 58)
+Updated: 2027-01-01 (slice 59)
 
 | Measure | Current |
 | --- | --- |
-| Rust source files | 332 |
-| Rust source lines | 103690 |
+| Rust source files | 336 |
+| Rust source lines | 104086 |
 | Reference non-test TypeScript files | 1,580 |
 | Reference non-test TypeScript lines | 318,510 |
 | Rough line coverage | about 32% |
