@@ -169,6 +169,7 @@ pub mod sponsored_git_setup;
 pub mod sponsored_in_place;
 pub mod sponsored_instant_setup;
 pub mod sponsored_os_policy;
+pub mod sponsored_procedure_inputs;
 pub mod sponsored_procedure_steps;
 pub mod sponsored_proposal_cta;
 pub mod sponsored_proposal_refresh;
