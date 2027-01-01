@@ -430,13 +430,7 @@ pub const SPONSORED_REFUSED_GIT_SUBCOMMANDS: &[&str] = &[
     "filter-branch",
 ];
 
-const GIT_VALUE_OPTIONS: &[&str] = &[
-    "-C",
-    "-c",
-    "--git-dir",
-    "--work-tree",
-    "--namespace",
-];
+use crate::sponsored_command_refusals::GIT_VALUE_OPTIONS;
 
 pub fn sponsored_git_subcommands(command: &str) -> Vec<String> {
     let mut found = Vec::new();
@@ -477,6 +471,13 @@ pub fn sponsored_refused_git_subcommand(command: &str) -> Option<String> {
     sponsored_git_subcommands(command)
         .into_iter()
         .find(|subcommand| SPONSORED_REFUSED_GIT_SUBCOMMANDS.contains(&subcommand.as_str()))
+        .or_else(|| {
+            let refused: BTreeSet<String> = SPONSORED_REFUSED_GIT_SUBCOMMANDS
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect();
+            crate::sponsored_command_refusals::sponsored_refused_git_invocation(command, &refused)
+        })
 }
 
 #[cfg(test)]

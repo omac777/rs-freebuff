@@ -159,6 +159,7 @@ pub mod sponsored_containment;
 pub mod sponsored_cli_capability;
 pub mod sponsored_linux_seccomp;
 pub mod sponsored_linux_runtime;
+pub mod sponsored_command_refusals;
 pub mod cli_logger;
 pub mod log_shipper;
 pub mod fatal_crash_report;
