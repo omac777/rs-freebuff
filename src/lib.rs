@@ -52,6 +52,7 @@ pub mod format_display;
 pub mod freebucks_display;
 pub mod thread_title;
 pub mod chat_history;
+pub mod background_wake;
 pub mod freebuff_session_relaunch;
 pub mod terminal_safe_text;
 pub mod model_request;
