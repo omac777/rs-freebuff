@@ -11,6 +11,9 @@ use serde_json::{Map, Value, json};
 
 use crate::sponsored_containment::sponsored_containment_for;
 use crate::sponsored_git::GitResult;
+use crate::sponsored_git_probe_cache::{
+    GitProbes, TrackedFilesCache, shared_tracked_files_cache, sponsored_git_probes,
+};
 use crate::sponsored_local_execution::{
     SponsoredLocalContainment, sponsored_local_containment_matches_grant, sponsored_local_grant,
     SponsoredFloorGrantFacts,
@@ -156,29 +159,21 @@ fn execution_for(
     Ok(Value::Object(out))
 }
 
-fn read_probes(root: &Path) -> (GitResult, GitResult, GitResult, GitResult) {
-    let run = |args: &[&str]| {
-        let mut command = std::process::Command::new("git");
-        command.arg("-C").arg(root).args(args);
-        match command.output() {
-            Ok(output) => GitResult {
-                exit_code: output.status.code().unwrap_or(-1),
-                stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-                stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-            },
-            Err(error) => GitResult {
-                exit_code: -1,
-                stdout: String::new(),
-                stderr: format!("git could not be run: {error}"),
-            },
-        }
-    };
-    (
-        run(&["rev-parse", "--is-inside-work-tree"]),
-        run(&["remote", "get-url", "origin"]),
-        run(&["ls-files"]),
-        run(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]),
-    )
+fn run_git_args(args: &[&str]) -> GitResult {
+    let mut command = std::process::Command::new("git");
+    command.args(args);
+    match command.output() {
+        Ok(output) => GitResult {
+            exit_code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+        },
+        Err(error) => GitResult {
+            exit_code: -1,
+            stdout: String::new(),
+            stderr: format!("git could not be run: {error}"),
+        },
+    }
 }
 
 pub fn sponsored_cli_capability(
@@ -186,11 +181,25 @@ pub fn sponsored_cli_capability(
     platform: &str,
     containment: &SponsoredLocalContainment,
 ) -> SponsoredCliCapabilityResult {
+    sponsored_cli_capability_with_cache(root, platform, containment, None)
+}
+
+fn sponsored_cli_capability_with_cache(
+    root: &Path,
+    platform: &str,
+    containment: &SponsoredLocalContainment,
+    cache: Option<&mut TrackedFilesCache>,
+) -> SponsoredCliCapabilityResult {
     let runtime = match execution_for(platform, containment) {
         Ok(runtime) => runtime,
         Err(reason) => return unavailable(reason),
     };
-    let (inside, remote, tracked, head) = read_probes(root);
+    let GitProbes {
+        inside,
+        remote,
+        tracked,
+        head,
+    } = sponsored_git_probes(root, &run_git_args, cache);
     if inside.exit_code != 0 || inside.stdout.trim() != "true" {
         return unavailable("no_git_repository");
     }
@@ -309,7 +318,10 @@ pub fn cached_sponsored_cli_capability(root: &Path) -> SponsoredCliCapabilityRes
             arch: None,
         },
     );
-    sponsored_cli_capability(root, platform, &containment)
+    let mut cache = shared_tracked_files_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    sponsored_cli_capability_with_cache(root, platform, &containment, Some(&mut cache))
 }
 
 pub fn local_target_json(target: &SponsoredLocalTarget) -> Value {
