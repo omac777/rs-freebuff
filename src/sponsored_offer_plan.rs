@@ -35,9 +35,10 @@ static TRAILING_PUNCT: LazyLock<Regex> =
 static WHITESPACE_RUN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\s+").expect("whitespace pattern valid"));
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SponsoredProposalState {
+    #[default]
     Offered,
     Accepted,
     Running,

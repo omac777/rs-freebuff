@@ -175,6 +175,7 @@ pub mod sponsored_procedure_inputs;
 pub mod sponsored_procedure_steps;
 pub mod sponsored_proposal_cta;
 pub mod sponsored_proposal_refresh;
+pub mod sponsored_proposal_view;
 pub mod sponsored_package_resolve;
 pub mod sponsored_run_credentials;
 pub mod sponsored_run_evidence;
