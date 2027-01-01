@@ -146,6 +146,7 @@ pub mod display_ads;
 pub mod inline_link_ad;
 pub mod ad_adoption;
 pub mod ad_expiry_clock;
+pub mod ad_link_utm;
 pub mod sponsored_survey_api;
 pub mod survey_events;
 pub mod analytics_log;
