@@ -169,6 +169,8 @@ pub mod sponsored_in_place;
 pub mod sponsored_os_policy;
 pub mod sponsored_proposal_cta;
 pub mod sponsored_package_resolve;
+pub mod sponsored_run_friction;
+pub mod sponsored_run_summary;
 pub mod sponsored_run_token;
 pub mod sponsored_windows;
 pub mod cli_logger;
