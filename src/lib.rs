@@ -188,6 +188,8 @@ pub mod sponsored_run_outcomes;
 pub mod sponsored_run_spec;
 pub mod sponsored_run_summary;
 pub mod sponsored_run_token;
+pub mod sponsored_signup_step;
+pub mod sponsored_skill_versions;
 pub mod sponsored_verification_reporting;
 pub mod sponsored_windows;
 pub mod cli_logger;
