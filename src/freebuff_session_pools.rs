@@ -47,11 +47,54 @@ pub struct FreebuffFreebucksWindow {
     #[serde(default)]
     pub limit: f64,
     #[serde(default)]
+    pub streak_bonus: Option<f64>,
+    #[serde(default)]
     pub spent: f64,
     #[serde(default)]
     pub remaining: f64,
     #[serde(default)]
     pub reset_at: String,
+    #[serde(default)]
+    pub reset_time_zone: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub open_hours: Option<Vec<FreebuffFreebucksOpenHour>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreebuffFreebucksOpenHour {
+    #[serde(default)]
+    pub amount: f64,
+    #[serde(default)]
+    pub starts_at: String,
+    #[serde(default)]
+    pub ends_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreebuffFreebucksMonthlyUsage {
+    #[serde(default)]
+    pub limit: f64,
+    #[serde(default)]
+    pub spent: f64,
+    #[serde(default)]
+    pub remaining: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreebuffFreebucksWallet {
+    #[serde(default)]
+    pub balance: f64,
+    #[serde(default)]
+    pub monthly_bonus: f64,
+    #[serde(default)]
+    pub monthly_usage: Option<FreebuffFreebucksMonthlyUsage>,
+    #[serde(default)]
+    pub next_bonus_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -64,6 +107,8 @@ pub struct FreebuffFreebucksInfo {
     pub claimable_grant_freebucks: Option<f64>,
     #[serde(default)]
     pub daily: FreebuffFreebucksWindow,
+    #[serde(default)]
+    pub wallet: FreebuffFreebucksWallet,
     #[serde(default)]
     pub spend_without_asking: Option<bool>,
     #[serde(default)]

@@ -189,6 +189,7 @@ mod tests {
                 spent: 5.0,
                 remaining: 5.0,
                 reset_at: String::new(),
+                ..Default::default()
             },
             prices: BTreeMap::from([("m".into(), 10.0)]),
             ..Default::default()
