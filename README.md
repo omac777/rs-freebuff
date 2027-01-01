@@ -1,7 +1,33 @@
 # rs-freebuff
 
 Rust rewrite of the Freebuff CLI, with full original capability and no other
-language runtime.
+language runtime. Linux and macOS/Unix only.
+
+## Progress dashboard
+
+Updated: 2026-12-31 (slice 26)
+
+| Measure | Current |
+| --- | --- |
+| Rust source files | 151 |
+| Rust source lines | 70,300 |
+| Reference non-test TypeScript files | 1,580 |
+| Reference non-test TypeScript lines | 318,510 |
+| Rough line coverage | about 22% |
+| Completed slices | 26 |
+
+The percentage is an estimate. Rust files do not map one-to-one to reference
+files, and the line count includes embedded prompts and tests.
+
+Done: local tools, prompt layer, compaction, step runner, agent loop, client
+tool bridge, MCP client, bundled base3/base2/subagent templates, model catalog
+and stores, Freebucks pools and session layer, session response helpers,
+relaunch recovery, premium reset, hours display, chat admission, session
+store, poll backoff, display formatters, streak line, wordmark.
+
+Remaining: local `.agents` TypeScript loading, native base2 `handleSteps`
+execution, terminal UI and hooks, theme and keyboard layers, slash commands,
+history and resume, sponsored runs, analytics and telemetry.
 
 ## Upstream reference
 
@@ -29,3 +55,9 @@ cargo +nightly test --no-run
 
 Do not run the binary. Running it against Freebuff services is against the
 terms of service.
+
+## Documentation
+
+- `USAGE.md`: usage, capabilities, safety rules.
+- `BUILD.md`: build, lint, test, and git flow.
+- `../STATE.md`: full slice log and gaps.
