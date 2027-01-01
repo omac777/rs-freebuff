@@ -468,6 +468,7 @@ dependencies = [
  "tree-sitter-rust",
  "tree-sitter-typescript",
  "url",
+ "uu-linux-kernel-seccomp",
  "uuid",
 ]
 
@@ -2035,6 +2036,15 @@ name = "utf_types"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
+
+[[package]]
+name = "uu-linux-kernel-seccomp"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d131ca7f85e2cdf643ba0213d424cedb96eaf6f56f161453381f4d6b7b66403a"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "uuid"

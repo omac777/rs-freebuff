@@ -211,8 +211,6 @@ pub fn sponsored_containment_for(platform: &str, deps: &ContainmentProbeDeps<'_>
     if !containment.is_available() {
         return containment;
     }
-    // The Linux probe omits the seccomp filter: the Rust seccomp builder is
-    // not ported yet. The namespace probe still proves bwrap can start.
     let _ = deps.arch;
     let ok = match platform {
         "darwin" => probe_darwin_sandbox(),
