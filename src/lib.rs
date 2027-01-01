@@ -55,6 +55,8 @@ pub mod chat_history;
 pub mod background_wake;
 pub mod input_profile;
 pub mod terminal_ui_utils;
+pub mod profile_survey;
+pub mod chat_input;
 pub mod freebuff_session_relaunch;
 pub mod terminal_safe_text;
 pub mod model_request;
