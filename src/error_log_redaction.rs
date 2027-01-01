@@ -51,7 +51,7 @@ pub fn clip_error_log_string(text: &str) -> String {
     }
 }
 
-fn summarize_analytics_value(value: &Value) -> Value {
+pub fn summarize_analytics_value(value: &Value) -> Value {
     match value {
         Value::Null => json!({ "kind": "null" }),
         Value::String(text) => {
