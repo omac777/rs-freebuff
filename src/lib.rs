@@ -191,6 +191,7 @@ pub mod sponsored_run_spec;
 pub mod sponsored_run_summary;
 pub mod sponsored_run_token;
 pub mod sponsored_signup_step;
+pub mod sponsored_skill;
 pub mod sponsored_skill_fit_format;
 pub mod sponsored_skill_versions;
 pub mod sponsored_verification_reporting;
