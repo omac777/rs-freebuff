@@ -155,6 +155,7 @@ pub mod exception_budget;
 pub mod posthog_client;
 pub mod sponsored_capabilities;
 pub mod sponsored_local_execution;
+pub mod sponsored_offer_plan;
 pub mod sponsored_containment;
 pub mod sponsored_cli_capability;
 pub mod sponsored_linux_seccomp;
