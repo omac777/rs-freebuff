@@ -113,6 +113,11 @@ fn ecosystem_manifests(ecosystem: &str) -> &'static [&'static str] {
     }
 }
 
+/// The manifest basenames a fit route ecosystem knows.
+pub fn sponsored_fit_ecosystem_manifests(ecosystem: &str) -> &'static [&'static str] {
+    ecosystem_manifests(ecosystem)
+}
+
 const SPONSORED_FIT_MOBILE_NAMES: [&str; 11] = [
     "AndroidManifest.xml",
     "settings.gradle",
