@@ -28,6 +28,11 @@ use crate::sponsored_git::run_sponsored_git;
 use crate::sponsored_proposal_api::SponsoredStateUpdate;
 use crate::sponsored_proposal_target::SponsoredLocalTarget;
 use crate::sponsored_proposal_view::SponsoredProposalStep;
+use crate::sponsored_skill_checks::SponsoredSkillCommandResult;
+use crate::sponsored_step_check_context::{
+    LocalSponsoredStepCheckContext, SponsoredStepShell,
+    capture_sponsored_step_baseline,
+};
 use crate::sponsored_step_driver::SponsoredStepProgress;
 
 pub const SPONSORED_DIAGNOSTIC_CAUSE_LIMIT: usize = 200;
@@ -789,6 +794,53 @@ pub fn last_run_store(project_root: &Path) -> Result<LastRunStore, String> {
         key: file.key,
         target: file.target,
     })
+}
+
+/// The step checks' default view of the project.
+pub struct SponsoredCliStepCheckInput<'a> {
+    pub workspace_root: PathBuf,
+    pub run_command: &'a dyn Fn(&str, u64) -> SponsoredSkillCommandResult,
+    /// The declared keys the user connected; a `credential_provided` check.
+    pub credential_names: Option<&'a dyn Fn() -> Vec<String>>,
+    /// Whether the user said they signed in; a `user_confirmed` check.
+    pub signup_confirmed: Option<&'a dyn Fn() -> bool>,
+}
+
+fn no_step_credentials() -> Vec<String> {
+    Vec::new()
+}
+
+fn no_step_signup() -> bool {
+    false
+}
+
+/// Build the CLI's step check context for a project root.
+///
+/// The baseline is captured here, before the turn's first segment. The CLI
+/// never runs a sponsored task on Windows, so the shell is POSIX.
+pub fn sponsored_cli_step_check_context<'a>(
+    input: &'a SponsoredCliStepCheckInput<'a>,
+) -> LocalSponsoredStepCheckContext<'a> {
+    let baseline = capture_sponsored_step_baseline(&input.workspace_root);
+    static DEFAULT_CREDENTIALS: fn() -> Vec<String> = no_step_credentials;
+    static DEFAULT_SIGNUP: fn() -> bool = no_step_signup;
+    let credential_names: &'a dyn Fn() -> Vec<String> = match input.credential_names
+    {
+        Some(credentials) => credentials,
+        None => &DEFAULT_CREDENTIALS,
+    };
+    let signup_confirmed: &'a dyn Fn() -> bool = match input.signup_confirmed {
+        Some(confirmed) => confirmed,
+        None => &DEFAULT_SIGNUP,
+    };
+    LocalSponsoredStepCheckContext::new(
+        input.workspace_root.clone(),
+        baseline,
+        input.run_command,
+        SponsoredStepShell::Posix,
+        credential_names,
+        signup_confirmed,
+    )
 }
 
 #[cfg(test)]
