@@ -13,7 +13,7 @@ Updated: 2027-01-02 (slice 124)
 | Rust source lines | 163144 |
 | Reference non-test TypeScript files | 1,580 |
 | Reference non-test TypeScript lines | 318,510 |
-| Rough line coverage | about 45% |
+| Rough line coverage | about 51% |
 | Completed slices | 124 |
 
 The percentage is an estimate. Rust files do not map one-to-one to reference
