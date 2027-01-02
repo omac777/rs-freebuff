@@ -41,9 +41,13 @@ use crate::sponsored_receipts::{
     changed_receipts, read_sponsored_ledger, undo_sponsored_receipts,
 };
 use crate::sponsored_run_spec::SponsoredRunSpec;
+use crate::sponsored_run_inflight::{
+    SponsoredInflightPort, SweepSponsoredInflightInput, sweep_sponsored_inflight_runs,
+};
 use crate::sponsored_run_spec_client::{
     SponsoredRunSpecCheck, check_sponsored_run_spec,
 };
+use crate::sponsored_proposal_api::SponsoredWriteResult;
 use crate::sponsored_proposal_target::SponsoredLocalTarget;
 use crate::sponsored_proposal_view::SponsoredProposalStep;
 use crate::sponsored_skill::sponsored_skill_directive;
@@ -854,6 +858,17 @@ pub trait SponsoredRunDeps: Send + Sync {
     fn last_run_write(&self, run_id: &str);
     fn last_run_read(&self) -> Option<String>;
     fn account_email(&self) -> Option<String>;
+    async fn report_state(
+        &self,
+        proposal_id: &str,
+        run_token: &str,
+        update: &SponsoredStateUpdate,
+        auth_token: &str,
+    ) -> SponsoredWriteResult;
+    fn now(&self) -> i64;
+    fn terminal_reports_read(&self) -> Option<String>;
+    fn terminal_reports_write(&self, raw: &str);
+    fn inflight(&self) -> Option<Arc<dyn SponsoredInflightPort + Send + Sync>>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -923,6 +938,8 @@ pub struct SponsoredRun {
     active: Mutex<Option<SponsoredActiveState>>,
     accepting: Mutex<bool>,
     prepared: Mutex<Option<SponsoredPrepared>>,
+    report_flush_lock: tokio::sync::Mutex<()>,
+    report_retry_timer: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl SponsoredRun {
@@ -935,6 +952,8 @@ impl SponsoredRun {
             active: Mutex::new(None),
             accepting: Mutex::new(false),
             prepared: Mutex::new(None),
+            report_flush_lock: tokio::sync::Mutex::new(()),
+            report_retry_timer: Mutex::new(None),
         }
     }
 
@@ -1498,6 +1517,260 @@ impl SponsoredRun {
             } else {
                 Some(sponsored_undo_brief(&ledger.advertiser_name, &result.restored))
             },
+        }
+    }
+
+    #[allow(dead_code)]
+    async fn report(self: &Arc<Self>, auth_token: &str, update: SponsoredStateUpdate) {
+        let active = self.active.lock().ok().and_then(|active| {
+            active.as_ref().map(|run| {
+                (
+                    run.proposal_id.clone(),
+                    run.run_token.clone(),
+                    run.run_id.clone(),
+                )
+            })
+        });
+        let Some((proposal_id, run_token, run_id)) = active else {
+            return;
+        };
+        self.report_with(&proposal_id, &run_token, auth_token, &update, &run_id)
+            .await;
+    }
+
+    #[allow(dead_code)]
+    async fn report_with(
+        self: &Arc<Self>,
+        proposal_id: &str,
+        run_token: &str,
+        auth_token: &str,
+        update: &SponsoredStateUpdate,
+        run_id: &str,
+    ) {
+        if !is_terminal_report_state(&update.state) {
+            let mut identified = update.clone();
+            identified.report_id = Some(format!("running:{run_id}"));
+            identified.run_id = Some(run_id.to_string());
+            let _ = self
+                .deps
+                .report_state(proposal_id, run_token, &identified, auth_token)
+                .await;
+            return;
+        }
+        let mut identified = update.clone();
+        identified.report_id = Some(crate::login::random_uuid_v4());
+        identified.run_id = Some(run_id.to_string());
+        let mut reports = self.read_terminal_reports();
+        let pending_match = reports.last().is_some_and(|pending| {
+            pending.proposal_id == proposal_id
+                && pending.update.run_id.as_deref() == Some(run_id)
+                && terminal_report_payload(&pending.update) == terminal_report_payload(update)
+        });
+        if pending_match {
+            self.release_inflight(run_id);
+            let _ = self.flush_terminal_reports(true, false).await;
+            return;
+        }
+        reports.push(DurableTerminalReport {
+            proposal_id: proposal_id.to_string(),
+            run_token: run_token.to_string(),
+            update: identified,
+            attempts: 0,
+            next_due_at: self.deps.now(),
+            last_error: None,
+            disposition: Some("pending".to_string()),
+        });
+        self.write_terminal_reports(&reports);
+        self.release_inflight(run_id);
+        let _ = self.flush_terminal_reports(true, false).await;
+    }
+
+    fn release_inflight(&self, run_id: &str) {
+        if let Some(inflight) = self.deps.inflight() {
+            inflight.remove(run_id);
+        }
+    }
+
+    fn sweep_inflight_runs(&self) {
+        let Some(inflight) = self.deps.inflight() else {
+            return;
+        };
+        let now = self.deps.now();
+        let deliveries = self.deps.receipts();
+        let has_outbox_report = |run_id: &str| {
+            self.read_terminal_reports()
+                .iter()
+                .any(|report| report.update.run_id.as_deref() == Some(run_id))
+        };
+        let changed_receipts = |run_id: &str| {
+            read_sponsored_ledger(deliveries.as_ref(), run_id)
+                .map(|ledger| changed_receipts(&ledger).len())
+                .unwrap_or(0)
+        };
+        let token_available = self.deps.get_token().is_some();
+        let mut enqueue = |record: &crate::sponsored_run_inflight::SponsoredInflightRecord,
+                           update: &Value| {
+            let Ok(mut update) = serde_json::from_value::<SponsoredStateUpdate>(update.clone())
+            else {
+                return;
+            };
+            update.report_id = Some(crate::login::random_uuid_v4());
+            update.run_id = Some(record.run_id.clone());
+            let mut reports = self.read_terminal_reports();
+            reports.push(DurableTerminalReport {
+                proposal_id: record.proposal_id.clone(),
+                run_token: record.run_token.clone(),
+                update,
+                attempts: 0,
+                next_due_at: self.deps.now(),
+                last_error: None,
+                disposition: Some("pending".to_string()),
+            });
+            self.write_terminal_reports(&reports);
+        };
+        let mut input = SweepSponsoredInflightInput {
+            inflight: inflight.as_ref(),
+            changed_receipts: &changed_receipts,
+            has_outbox_report: &has_outbox_report,
+            token_available,
+            now,
+            enqueue: &mut enqueue,
+        };
+        let _ = sweep_sponsored_inflight_runs(&mut input);
+    }
+
+    fn read_terminal_reports(&self) -> Vec<DurableTerminalReport> {
+        let Some(raw) = self.deps.terminal_reports_read() else {
+            return Vec::new();
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+            return Vec::new();
+        };
+        let Some(items) = parsed.as_array() else {
+            return Vec::new();
+        };
+        items
+            .iter()
+            .filter_map(|item| serde_json::from_value(item.clone()).ok())
+            .collect()
+    }
+
+    fn write_terminal_reports(&self, reports: &[DurableTerminalReport]) {
+        if let Ok(raw) = serde_json::to_string(reports) {
+            self.deps.terminal_reports_write(&raw);
+        }
+    }
+
+    async fn flush_terminal_reports(
+        self: &Arc<Self>,
+        force: bool,
+        sweep: bool,
+    ) -> Option<SponsoredWriteResult> {
+        let _guard = self.report_flush_lock.lock().await;
+        if sweep {
+            self.sweep_inflight_runs();
+        }
+        self.flush_terminal_reports_serial(force).await
+    }
+
+    async fn flush_terminal_reports_serial(
+        self: &Arc<Self>,
+        force: bool,
+    ) -> Option<SponsoredWriteResult> {
+        let mut reports = self.read_terminal_reports();
+        let mut last: Option<SponsoredWriteResult> = None;
+        let mut retry_at: Option<i64> = None;
+        let mut retry_no_later_than = |at: i64| {
+            retry_at = Some(retry_at.map_or(at, |current| current.min(at)));
+        };
+        for report in reports.clone() {
+            if report.disposition.as_deref() == Some("permanent_refusal") {
+                continue;
+            }
+            if !force && report.next_due_at > self.deps.now() {
+                retry_no_later_than(report.next_due_at);
+                continue;
+            }
+            let Some(auth_token) = self.deps.get_token() else {
+                retry_no_later_than(self.deps.now() + TERMINAL_REPORT_RETRY_MAX_MS);
+                break;
+            };
+            last = Some(
+                self.deps
+                    .report_state(
+                        &report.proposal_id,
+                        &report.run_token,
+                        &report.update,
+                        &auth_token,
+                    )
+                    .await,
+            );
+            reports = self.read_terminal_reports();
+            let report_id = report.update.report_id.clone();
+            let Some(index) = reports
+                .iter()
+                .position(|candidate| candidate.update.report_id == report_id)
+            else {
+                continue;
+            };
+            reports[index] = report.clone();
+            let failure = match last.as_ref() {
+                Some(SponsoredWriteResult::Err { status, message }) => {
+                    Some((*status, message.clone()))
+                }
+                _ => None,
+            };
+            if let Some((status, message)) = failure {
+                let mut updated = report.clone();
+                updated.attempts += 1;
+                updated.last_error = Some(message);
+                if is_permanent_report_refusal(status) {
+                    updated.disposition = Some("permanent_refusal".to_string());
+                    reports[index] = updated;
+                    self.write_terminal_reports(&reports);
+                    continue;
+                }
+                updated.disposition = Some("pending".to_string());
+                let backoff = 2_i64
+                    .pow(updated.attempts.min(8))
+                    .saturating_mul(1000)
+                    .min(TERMINAL_REPORT_RETRY_MAX_MS);
+                updated.next_due_at = self.deps.now() + backoff;
+                reports[index] = updated.clone();
+                self.write_terminal_reports(&reports);
+                retry_no_later_than(updated.next_due_at);
+                continue;
+            }
+            reports.retain(|candidate| candidate.update.report_id != report_id);
+            self.write_terminal_reports(&reports);
+        }
+        if let Some(at) = retry_at {
+            self.schedule_terminal_retry(at);
+        }
+        last
+    }
+
+    fn schedule_terminal_retry(self: &Arc<Self>, due_at: i64) {
+        if let Ok(mut slot) = self.report_retry_timer.lock()
+            && let Some(handle) = slot.take()
+        {
+            handle.abort();
+        }
+        let delay = due_at
+            .saturating_sub(self.deps.now())
+            .clamp(0, TERMINAL_REPORT_RETRY_MAX_MS) as u64;
+        let weak = Arc::downgrade(self);
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            if let Some(run) = weak.upgrade() {
+                if let Ok(mut slot) = run.report_retry_timer.lock() {
+                    *slot = None;
+                }
+                let _ = run.flush_terminal_reports(false, false).await;
+            }
+        });
+        if let Ok(mut slot) = self.report_retry_timer.lock() {
+            *slot = Some(handle);
         }
     }
 }

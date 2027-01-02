@@ -68,7 +68,7 @@ pub struct SponsoredReceiptLedgerInit {
     pub project_root: String,
 }
 
-pub trait SponsoredReceiptStore {
+pub trait SponsoredReceiptStore: Send + Sync {
     fn read(&self, run_id: &str) -> Option<String>;
     fn write(&self, run_id: &str, value: &str) -> Result<(), String>;
 }
@@ -536,22 +536,22 @@ impl SponsoredReceiptStore for SponsoredReceiptFileStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
-    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
 
     #[derive(Clone, Default)]
     struct MemoryStore {
-        files: Rc<RefCell<HashMap<String, String>>>,
+        files: Arc<Mutex<HashMap<String, String>>>,
     }
 
     impl SponsoredReceiptStore for MemoryStore {
         fn read(&self, run_id: &str) -> Option<String> {
-            self.files.borrow().get(run_id).cloned()
+            self.files.lock().expect("memory store").get(run_id).cloned()
         }
 
         fn write(&self, run_id: &str, value: &str) -> Result<(), String> {
             self.files
-                .borrow_mut()
+                .lock()
+                .expect("memory store")
                 .insert(run_id.to_string(), value.to_string());
             Ok(())
         }
