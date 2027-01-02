@@ -17,6 +17,8 @@ use crate::terminal_safe_text::sanitize_terminal_text;
 pub struct SponsoredProposal {
     pub id: String,
     pub advertiser_name: String,
+    pub headline: String,
+    pub body: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -302,6 +304,8 @@ mod tests {
                 proposal: SponsoredProposal {
                     id: "proposal-1".to_string(),
                     advertiser_name: "Acme Deploys".to_string(),
+                    headline: "Add deploy previews".to_string(),
+                    body: "Preview every pull request.".to_string(),
                 },
                 busy: false,
                 menu_open: false,

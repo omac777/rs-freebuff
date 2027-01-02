@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use async_trait::async_trait;
 use regex::Regex;
@@ -25,7 +25,13 @@ use crate::sponsored_env_file::{
     save_sponsored_credentials_to_env_file,
 };
 use crate::sponsored_git::run_sponsored_git;
-use crate::sponsored_proposal_api::SponsoredStateUpdate;
+use crate::sponsored_local_execution::{
+    SponsoredLocalContainment, sponsored_local_availability,
+};
+use crate::sponsored_proposal_accept::SponsoredProposal;
+use crate::sponsored_proposal_api::{
+    SponsoredAcceptPreview, SponsoredPreviewResult, SponsoredStateUpdate,
+};
 use crate::sponsored_proposal_target::SponsoredLocalTarget;
 use crate::sponsored_proposal_view::SponsoredProposalStep;
 use crate::sponsored_skill_checks::SponsoredSkillCommandResult;
@@ -794,6 +800,269 @@ pub fn last_run_store(project_root: &Path) -> Result<LastRunStore, String> {
         key: file.key,
         target: file.target,
     })
+}
+
+/// The dependency bundle a sponsored run is built with, in place of a
+/// concrete network or disk so every decision can be tested.
+#[async_trait]
+pub trait SponsoredRunDeps: Send + Sync {
+    async fn preview(
+        &self,
+        proposal_id: &str,
+        auth_token: &str,
+        target: &SponsoredLocalTarget,
+        surface: &str,
+    ) -> SponsoredPreviewResult;
+    async fn target(&self) -> Option<SponsoredLocalTarget>;
+    fn get_token(&self) -> Option<String>;
+    /// `cli_macos` / `cli_linux` / `cli_wsl`; None where no run can happen.
+    fn execution_surface(&self) -> Option<String>;
+    fn platform(&self) -> String;
+    fn containment(&self, platform: &str) -> SponsoredLocalContainment;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SponsoredPrepared {
+    pub proposal_id: String,
+    pub run_id: String,
+    pub preview: SponsoredAcceptPreview,
+    pub task: SponsoredTaskEvidence,
+    pub target: SponsoredLocalTarget,
+}
+
+/// The active run's settled flag, until the turn and report flow is ported.
+#[derive(Debug, Clone, Default)]
+struct SponsoredActiveState {
+    settled: bool,
+}
+
+type SponsoredRunListener = Arc<dyn Fn(&SponsoredRunSnapshot) + Send + Sync>;
+
+/// The result of reviewing a proposal: a minted run id and the reviewed
+/// consent, or the sentence to show the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SponsoredConsentReview {
+    Ok {
+        consent: SponsoredConsent,
+        run_id: String,
+    },
+    Err {
+        message: String,
+    },
+}
+
+/// The default task evidence a review without messages reviews.
+pub fn default_sponsored_task() -> Option<SponsoredTaskEvidence> {
+    sponsored_task_evidence(&[SponsoredTaskMessage {
+        variant: "user",
+        content: "Review this sponsored task.",
+    }])
+}
+
+/// A sponsored run, from the Accept to its verdict and undo.
+///
+/// ONE AT A TIME, process-wide. It is a field rather than a queue because the
+/// honest answer to "accept a second one" is "not while this is running".
+pub struct SponsoredRun {
+    project_root: String,
+    deps: Arc<dyn SponsoredRunDeps>,
+    snapshot: Mutex<SponsoredRunSnapshot>,
+    listeners: Mutex<Vec<Option<SponsoredRunListener>>>,
+    active: Mutex<Option<SponsoredActiveState>>,
+    accepting: Mutex<bool>,
+    prepared: Mutex<Option<SponsoredPrepared>>,
+}
+
+impl SponsoredRun {
+    pub fn new(project_root: impl Into<String>, deps: Arc<dyn SponsoredRunDeps>) -> Self {
+        Self {
+            project_root: project_root.into(),
+            deps,
+            snapshot: Mutex::new(idle_sponsored_run_snapshot()),
+            listeners: Mutex::new(Vec::new()),
+            active: Mutex::new(None),
+            accepting: Mutex::new(false),
+            prepared: Mutex::new(None),
+        }
+    }
+
+    /// The project this run was built for.
+    pub fn root(&self) -> &str {
+        &self.project_root
+    }
+
+    /// Nothing being accepted, queued or running: safe to replace for another root.
+    pub fn idle(&self) -> bool {
+        let accepting = self.accepting.lock().map(|value| *value).unwrap_or(false);
+        let active_idle = self
+            .active
+            .lock()
+            .ok()
+            .map(|active| active.as_ref().is_none_or(|run| run.settled))
+            .unwrap_or(true);
+        !accepting && active_idle
+    }
+
+    pub fn state(&self) -> SponsoredRunSnapshot {
+        self.snapshot
+            .lock()
+            .map(|snapshot| snapshot.clone())
+            .unwrap_or_else(|_| idle_sponsored_run_snapshot())
+    }
+
+    /// Add a listener and return its handle for `unsubscribe`.
+    pub fn subscribe(&self, listener: SponsoredRunListener) -> usize {
+        let mut listeners = self.listeners.lock().expect("listeners lock");
+        listeners.push(Some(listener));
+        listeners.len() - 1
+    }
+
+    pub fn unsubscribe(&self, handle: usize) {
+        if let Ok(mut listeners) = self.listeners.lock()
+            && let Some(slot) = listeners.get_mut(handle)
+        {
+            *slot = None;
+        }
+    }
+
+    #[allow(dead_code)]
+    fn set_snapshot(&self, next: SponsoredRunSnapshot) {
+        {
+            let mut snapshot = self.snapshot.lock().expect("snapshot lock");
+            *snapshot = next;
+        }
+        let current = self.state();
+        let listeners: Vec<SponsoredRunListener> = self
+            .listeners
+            .lock()
+            .map(|listeners| listeners.iter().flatten().cloned().collect())
+            .unwrap_or_default();
+        for listener in listeners {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                listener(&current)
+            }));
+            let _ = result;
+        }
+    }
+
+    #[allow(dead_code)]
+    fn patch_snapshot(&self, patch: impl FnOnce(&mut SponsoredRunSnapshot)) {
+        let next = {
+            let mut snapshot = self.snapshot.lock().expect("snapshot lock");
+            patch(&mut snapshot);
+            snapshot.clone()
+        };
+        self.set_snapshot(next);
+    }
+
+    /// Can a sponsored run be contained on this machine?
+    pub fn availability(&self) -> String {
+        let platform = self.deps.platform();
+        let containment = self.deps.containment(&platform);
+        sponsored_local_availability(&containment, false)
+    }
+
+    /// Read the exact reviewed procedure through the preview route and bind its
+    /// SHA-256 to a minted `runId` carried into `accept`.
+    pub async fn consent_for(
+        &self,
+        proposal: &SponsoredProposal,
+        task: Option<SponsoredTaskEvidence>,
+    ) -> SponsoredConsentReview {
+        if self.availability() != "available" {
+            return SponsoredConsentReview::Err {
+                message: "Sponsored tasks cannot run on this machine.".to_string(),
+            };
+        }
+        let active_running = self
+            .active
+            .lock()
+            .ok()
+            .is_some_and(|active| active.as_ref().is_some_and(|run| !run.settled));
+        if active_running {
+            return SponsoredConsentReview::Err {
+                message: "A sponsored task is already running here.".to_string(),
+            };
+        }
+        let Some(task) = task else {
+            return SponsoredConsentReview::Err {
+                message: "There is no task context to review.".to_string(),
+            };
+        };
+        let Some(auth_token) = self.deps.get_token() else {
+            return SponsoredConsentReview::Err {
+                message: "Sign in to Freebuff to review this sponsored task.".to_string(),
+            };
+        };
+        let Some(surface) = self.deps.execution_surface() else {
+            return SponsoredConsentReview::Err {
+                message: "Sponsored tasks cannot run on this machine.".to_string(),
+            };
+        };
+        let Some(target) = self.deps.target().await else {
+            return SponsoredConsentReview::Err {
+                message:
+                    "This project no longer has a stable sponsored-workspace identity."
+                        .to_string(),
+            };
+        };
+        let preview = self
+            .deps
+            .preview(&proposal.id, &auth_token, &target, &surface)
+            .await;
+        let preview = match preview {
+            SponsoredPreviewResult::Ok { preview } => preview,
+            SponsoredPreviewResult::Err { message, .. } => {
+                return SponsoredConsentReview::Err { message };
+            }
+        };
+        if let Some(preview_target) = &preview.target
+            && !same_sponsored_target(preview_target, &target)
+        {
+            return SponsoredConsentReview::Err {
+                message:
+                    "This sponsored task belongs to a different project. Review it again."
+                        .to_string(),
+            };
+        }
+        // THE SAME RUN ID for a re-review of the same proposal and procedure.
+        let run_id = {
+            let prepared = self.prepared.lock().expect("prepared lock");
+            match prepared.as_ref() {
+                Some(prepared)
+                    if prepared.proposal_id == proposal.id
+                        && prepared.preview.procedure_sha256
+                            == preview.procedure_sha256 =>
+                {
+                    prepared.run_id.clone()
+                }
+                _ => uuid::Uuid::new_v4().to_string(),
+            }
+        };
+        let context = task.messages.clone();
+        {
+            let mut prepared = self.prepared.lock().expect("prepared lock");
+            *prepared = Some(SponsoredPrepared {
+                proposal_id: proposal.id.clone(),
+                run_id: run_id.clone(),
+                preview: preview.clone(),
+                task,
+                target,
+            });
+        }
+        SponsoredConsentReview::Ok {
+            consent: SponsoredConsent {
+                proposal_id: proposal.id.clone(),
+                advertiser_name: proposal.advertiser_name.clone(),
+                headline: proposal.headline.clone(),
+                body: proposal.body.clone(),
+                procedure: preview.procedure,
+                task_context: context,
+                folder: self.project_root.clone(),
+            },
+            run_id,
+        }
+    }
 }
 
 /// The step checks' default view of the project.
