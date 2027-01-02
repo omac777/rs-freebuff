@@ -169,6 +169,7 @@ pub mod agentic_ad_lab_batch;
 pub mod agentic_ad_lab_desktop;
 pub mod agentic_ad_lab_run;
 pub mod agentic_ad_lab_trace;
+pub mod agentic_bench_env;
 pub mod agentic_bench_families;
 pub mod agentic_bench_snapshot;
 pub mod local_agentic_test;
