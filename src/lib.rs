@@ -167,6 +167,7 @@ pub mod ad_expiry;
 pub mod agentic_ad_lab;
 pub mod agentic_ad_lab_batch;
 pub mod agentic_ad_lab_desktop;
+pub mod agentic_ad_lab_skill;
 pub mod agentic_ad_lab_run;
 pub mod agentic_ad_lab_trace;
 pub mod agentic_bench_env;
