@@ -1776,8 +1776,8 @@ pub trait SponsoredRunDeps: Send + Sync {
         cancelled: bool,
     ) -> SponsoredPackageResolveResponse;
     /// The tool overrides for this turn; injected so tests need no sandbox.
-    fn override_tools(&self, _context: &SponsoredToolContext) -> SponsoredOverrideTools {
-        SponsoredOverrideTools::new()
+    fn override_tools(&self, context: &SponsoredToolContext) -> SponsoredOverrideTools {
+        crate::sponsored_tool_overrides::sponsored_override_tools(context)
     }
     /// The root agent id to run as, or the compiled mode's when absent.
     fn agent_id(&self, _model_id: &str) -> Option<String> {

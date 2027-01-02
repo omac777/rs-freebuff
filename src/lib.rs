@@ -290,6 +290,7 @@ pub mod sponsored_sandbox;
 pub mod terminal_broker;
 pub mod sponsored_terminal_broker;
 pub mod sponsored_rooted_fs;
+pub mod sponsored_tool_overrides;
 pub mod sponsored_step_check_context;
 pub mod sponsored_step_driver;
 pub mod sponsored_skill_versions;
