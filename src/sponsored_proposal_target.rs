@@ -8,6 +8,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use regex::Regex;
+use serde::Serialize;
 
 fn normalize_repo_full_name(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_matches('/');
@@ -82,10 +83,17 @@ pub fn sponsored_workspace_id(root: &str) -> Option<String> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
 pub enum SponsoredLocalTarget {
-    Repo { repo_full_name: String },
-    Workspace { workspace_id: String },
+    Repo {
+        #[serde(rename = "repoFullName")]
+        repo_full_name: String,
+    },
+    Workspace {
+        #[serde(rename = "workspaceId")]
+        workspace_id: String,
+    },
 }
 
 impl SponsoredLocalTarget {
