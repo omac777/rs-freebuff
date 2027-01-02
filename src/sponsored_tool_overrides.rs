@@ -338,6 +338,7 @@ struct RunTerminalCommandHandler {
     skill_unresolved: bool,
     install_tool: bool,
     terminal_broker: Result<Arc<dyn TerminalCommandBroker>, String>,
+    signal: crate::sponsored_run::SponsoredAbortHandle,
 }
 
 #[async_trait]
@@ -398,6 +399,7 @@ impl SponsoredOverrideHandler for RunTerminalCommandHandler {
                     Path::new(&self.workspace_root),
                     &forwarded,
                     Some(&**broker),
+                    Some(&self.signal),
                 )
                 .await
             }
@@ -461,6 +463,7 @@ pub fn sponsored_override_tools(context: &SponsoredToolContext) -> SponsoredOver
             skill_unresolved: context.skill_unresolved,
             install_tool: context.install_tool,
             terminal_broker: context.terminal_broker.clone(),
+            signal: context.signal.clone(),
         }),
     );
     tools
