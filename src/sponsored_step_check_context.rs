@@ -272,6 +272,109 @@ impl SponsoredSkillCheckContext for LocalSponsoredStepCheckContext<'_> {
     }
 }
 
+/// Runs one shell command for the step checks.
+pub type SponsoredStepCheckCommandRunner =
+    Box<dyn Fn(&str, u64) -> SponsoredSkillCommandResult>;
+
+/// A step check context that owns its callbacks and baseline, so it can be
+/// built before a turn starts and used for the whole turn.
+pub struct OwnedSponsoredStepCheckContext {
+    root: PathBuf,
+    baseline: SponsoredStepBaseline,
+    run_command: SponsoredStepCheckCommandRunner,
+    credential_names: Box<dyn Fn() -> Vec<String>>,
+    signup_confirmed: Box<dyn Fn() -> bool>,
+}
+
+impl OwnedSponsoredStepCheckContext {
+    pub fn new(
+        workspace_root: PathBuf,
+        run_command: SponsoredStepCheckCommandRunner,
+        credential_names: Box<dyn Fn() -> Vec<String>>,
+        signup_confirmed: Box<dyn Fn() -> bool>,
+    ) -> Self {
+        let baseline = capture_sponsored_step_baseline(&workspace_root);
+        Self {
+            root: workspace_root,
+            baseline,
+            run_command,
+            credential_names,
+            signup_confirmed,
+        }
+    }
+
+    fn read_workspace_file(&self, relative: &str) -> Option<String> {
+        let absolute = self.root.join(relative);
+        let metadata = fs::metadata(&absolute).ok()?;
+        if !metadata.is_file() || metadata.len() > STEP_CHECK_MAX_FILE_BYTES {
+            return None;
+        }
+        let bytes = fs::read(&absolute).ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+impl SponsoredSkillCheckContext for OwnedSponsoredStepCheckContext {
+    fn files(&self) -> Vec<String> {
+        project_files(&self.root)
+    }
+
+    fn changed_files(&self) -> Vec<String> {
+        let mut changed = Vec::new();
+        for file in project_files(&self.root) {
+            if let Some(now) = stamp(&self.root, &file)
+                && self.baseline.get(&file) != Some(&now)
+            {
+                changed.push(file);
+            }
+        }
+        changed
+    }
+
+    fn read_file(&self, path: &str) -> Option<String> {
+        self.read_workspace_file(path)
+    }
+
+    fn run_script(&self, script: &str, timeout_seconds: u64) -> SponsoredSkillScriptRun {
+        let manifest = self.read_workspace_file("package.json");
+        let mut scripts: serde_json::Map<String, Value> = serde_json::Map::new();
+        if let Ok(Value::Object(parsed)) =
+            serde_json::from_str::<Value>(manifest.as_deref().unwrap_or("{}"))
+            && let Some(Value::Object(found)) = parsed.get("scripts")
+        {
+            scripts = found.clone();
+        }
+        if scripts.get(script).and_then(Value::as_str).is_none() {
+            return SponsoredSkillScriptRun::Missing;
+        }
+        let pm = package_manager_of(&self.root);
+        let command = sponsored_step_command_line(
+            &[pm.to_string(), "run".to_string(), script.to_string()],
+            SponsoredStepShell::Posix,
+        );
+        SponsoredSkillScriptRun::Completed((self.run_command)(&command, timeout_seconds))
+    }
+
+    fn run_command(
+        &self,
+        argv: &[String],
+        timeout_seconds: u64,
+    ) -> SponsoredSkillCommandResult {
+        let command = sponsored_step_command_line(argv, SponsoredStepShell::Posix);
+        (self.run_command)(&command, timeout_seconds)
+    }
+
+    fn credential_provided(&self, env: &str) -> bool {
+        (self.credential_names)()
+            .iter()
+            .any(|name| name == env)
+    }
+
+    fn user_confirmed(&self, _check_id: &str) -> bool {
+        (self.signup_confirmed)()
+    }
+}
+
 fn text_field(value: Option<&Value>, key: &str) -> String {
     value
         .and_then(|value| value.get(key))

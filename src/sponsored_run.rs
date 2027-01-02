@@ -74,8 +74,8 @@ use crate::sponsored_proposal_view::SponsoredProposalStep;
 use crate::sponsored_skill::sponsored_skill_directive;
 use crate::sponsored_skill_checks::SponsoredSkillCommandResult;
 use crate::sponsored_step_check_context::{
-    LocalSponsoredStepCheckContext, SPONSORED_STEP_FIX_MIN_GRANT_MS, SponsoredStepShell,
-    capture_sponsored_step_baseline,
+    LocalSponsoredStepCheckContext, OwnedSponsoredStepCheckContext, SPONSORED_STEP_FIX_MIN_GRANT_MS,
+    SponsoredStepCheckCommandRunner, SponsoredStepShell, capture_sponsored_step_baseline,
 };
 use crate::sponsored_run_inflight::{
     SPONSORED_INFLIGHT_VERSION, SponsoredInflightRecord,
@@ -2253,6 +2253,31 @@ impl SponsoredRun {
         self.deps
             .resolve_package(proposal_id, run_token, request, &auth_token, false)
             .await
+    }
+
+    /// Build the turn's step check context, with the baseline captured now and
+    /// the held credential names read from the live run.
+    pub fn step_check_context(
+        self: &Arc<Self>,
+        run_command: SponsoredStepCheckCommandRunner,
+    ) -> Box<dyn crate::sponsored_skill_checks::SponsoredSkillCheckContext> {
+        let weak = Arc::downgrade(self);
+        let credential_names = Box::new(move || {
+            weak.upgrade()
+                .and_then(|run| {
+                    run.active.lock().ok().and_then(|slot| {
+                        slot.as_ref()
+                            .map(|active| active.credentials.names())
+                    })
+                })
+                .unwrap_or_default()
+        });
+        Box::new(OwnedSponsoredStepCheckContext::new(
+            PathBuf::from(&self.project_root),
+            run_command,
+            credential_names,
+            Box::new(|| false),
+        ))
     }
 
     /// Drive a skill's step checks around the turn's agent segments. The
