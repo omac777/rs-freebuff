@@ -198,8 +198,8 @@ fn random_hex_12() -> String {
     uuid[..12].to_string()
 }
 
-#[async_trait(?Send)]
-pub trait SponsoredEnvFileHost {
+#[async_trait]
+pub trait SponsoredEnvFileHost: Send + Sync {
     async fn is_ignored(&self, workspace: &Path, relative: &str) -> bool;
 
     async fn staging_dir(&self, _workspace: &Path) -> Option<PathBuf> {

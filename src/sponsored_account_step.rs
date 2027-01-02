@@ -12,6 +12,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::{oneshot, watch};
 
@@ -98,7 +99,8 @@ impl SponsoredAccountAnswer {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SponsoredAccountStatus {
     Confirmed,
     Declined,
@@ -115,7 +117,7 @@ impl SponsoredAccountStatus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SponsoredAccountResult {
     pub status: SponsoredAccountStatus,
     pub note: String,

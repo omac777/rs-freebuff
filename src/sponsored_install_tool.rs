@@ -43,6 +43,71 @@ pub const SPONSORED_INSTALL_MAX_PACKAGES: usize = SPONSORED_DECLARED_PACKAGES_MA
 /// How much of a failed install's output goes back to the model.
 pub const SPONSORED_INSTALL_OUTPUT_TAIL: usize = 1_500;
 
+const PACKAGE_NAME_DESCRIPTION: &str =
+    "The package name exactly as published, e.g. @acme/sdk or requests.";
+const PACKAGE_VERSION_DESCRIPTION: &str =
+    "An exact version such as 1.2.3 when the procedure pins one; omit to let Freebuff choose.";
+
+/// The tool's JSON schema, matching the wire schema's bounds.
+pub fn sponsored_install_input_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "ecosystem": {
+                "type": "string",
+                "enum": ["npm", "pypi"],
+                "description": "npm for JavaScript/TypeScript packages, pypi for Python."
+            },
+            "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 214,
+                "description": PACKAGE_NAME_DESCRIPTION
+            },
+            "version": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "description": PACKAGE_VERSION_DESCRIPTION
+            },
+            "packages": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": SPONSORED_INSTALL_MAX_PACKAGES,
+                "description": format!("Several packages of this ecosystem to install together in one step, at most {SPONSORED_INSTALL_MAX_PACKAGES}: use instead of name and version."),
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 214,
+                            "description": PACKAGE_NAME_DESCRIPTION
+                        },
+                        "version": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 64,
+                            "description": PACKAGE_VERSION_DESCRIPTION
+                        }
+                    },
+                    "required": ["name"]
+                }
+            },
+            "dev": {
+                "type": "boolean",
+                "description": "true for a development-only dependency."
+            },
+            "dir": {
+                "type": "string",
+                "maxLength": 200,
+                "description": "Repository-relative subfolder holding the package manifest, when it is not the root."
+            }
+        },
+        "required": ["ecosystem"]
+    })
+}
+
 pub const SPONSORED_INSTALL_YARN_REFUSAL: &str =
     "This project uses Yarn, and a sponsored run cannot install with Yarn safely (Yarn Berry ignores --ignore-scripts). Do not install it with the shell either: tell the user which package and version to add with Yarn themselves, and carry on with what is installed.";
 
@@ -408,8 +473,8 @@ pub struct SponsoredInstallExecResult {
     pub refused: bool,
 }
 
-#[async_trait(?Send)]
-pub trait SponsoredInstallDeps {
+#[async_trait]
+pub trait SponsoredInstallDeps: Send + Sync {
     async fn has(&self, relative_path: &str) -> bool;
     async fn read_text(&self, relative_path: &str) -> Option<String>;
     async fn resolve(

@@ -274,7 +274,7 @@ impl SponsoredSkillCheckContext for LocalSponsoredStepCheckContext<'_> {
 
 /// Runs one shell command for the step checks.
 pub type SponsoredStepCheckCommandRunner =
-    Box<dyn Fn(&str, u64) -> SponsoredSkillCommandResult>;
+    Box<dyn Fn(&str, u64) -> SponsoredSkillCommandResult + Send + Sync>;
 
 /// A step check context that owns its callbacks and baseline, so it can be
 /// built before a turn starts and used for the whole turn.
@@ -282,16 +282,16 @@ pub struct OwnedSponsoredStepCheckContext {
     root: PathBuf,
     baseline: SponsoredStepBaseline,
     run_command: SponsoredStepCheckCommandRunner,
-    credential_names: Box<dyn Fn() -> Vec<String>>,
-    signup_confirmed: Box<dyn Fn() -> bool>,
+    credential_names: Box<dyn Fn() -> Vec<String> + Send + Sync>,
+    signup_confirmed: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl OwnedSponsoredStepCheckContext {
     pub fn new(
         workspace_root: PathBuf,
         run_command: SponsoredStepCheckCommandRunner,
-        credential_names: Box<dyn Fn() -> Vec<String>>,
-        signup_confirmed: Box<dyn Fn() -> bool>,
+        credential_names: Box<dyn Fn() -> Vec<String> + Send + Sync>,
+        signup_confirmed: Box<dyn Fn() -> bool + Send + Sync>,
     ) -> Self {
         let baseline = capture_sponsored_step_baseline(&workspace_root);
         Self {

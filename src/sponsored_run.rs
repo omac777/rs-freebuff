@@ -4,9 +4,11 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::future::Future;
 use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use async_trait::async_trait;
 use regex::Regex;
@@ -30,8 +32,44 @@ use crate::sponsored_run_inflight::{
 };
 use crate::private_state::{atomic_private_write, private_state_file};
 use crate::sponsored_account_step::{
-    SponsoredAccountAsk, SponsoredCredentialSaveOptions, drawable_email,
+    SPONSORED_ACCOUNT_STEP_MARGIN_MS, SponsoredAccountAsk, SponsoredAccountResult,
+    SponsoredAccountStep, SponsoredAccountStepDeps, SponsoredCredentialSaveOptions,
+    SponsoredHeldCredentials, SponsoredInstantSetupStep, drawable_email,
 };
+use crate::sponsored_agent::{
+    DeferredSignup, SponsoredAgentOptions, build_sponsored_prompt, build_sponsored_spec_prompt,
+    sponsored_agent_definition,
+};
+use crate::sponsored_custom_tools::{
+    SponsoredCustomTool, sponsored_friction_tool, sponsored_install_tool, sponsored_signup_tool,
+};
+use crate::sponsored_instant_setup::declared_instant_setup;
+use crate::sponsored_instant_setup_step::{
+    SponsoredInstantSetupGrantFn, SponsoredInstantSetupStepInput, sponsored_instant_setup_step,
+};
+use crate::sponsored_override_tools::{
+    SponsoredOverrideHandler, SponsoredOverrideTools, before_first_sponsored_tool_call,
+    redact_sponsored_override_tools,
+};
+use crate::sponsored_declared_installs::{
+    SponsoredDeclaredPackage, sponsored_declared_packages_for_procedure_sha256,
+};
+use crate::sponsored_compute_contract::sponsored_compute_run_deadline_ms;
+use crate::sponsored_git::sponsored_runtime_dir;
+use crate::sponsored_procedure_inputs::{
+    SponsoredProcedureRuntimeInputs, advertiser_click_id_from_link,
+};
+use crate::sponsored_run_credentials::SponsoredRunCredential;
+use crate::sponsored_run_links::{
+    SponsoredRunLinks, sponsored_run_links, sponsored_run_links_signup_step,
+};
+use crate::sponsored_signup_step::SponsoredSignupStep;
+use crate::sponsored_install_tool::{
+    SPONSORED_INSTALL_ABORTED_REFUSAL, SponsoredInstallDeps, SponsoredInstallEcosystem,
+    SponsoredInstallExecResult,
+};
+use crate::freebuff_agent_selection::get_freebuff_cli_agent_id_for_model;
+use crate::open_url::safe_open;
 use crate::sponsored_in_place::{
     SponsoredInPlaceVerdict, SponsoredTurnEnding, sponsored_in_place_verdict,
     sponsored_partial_edits_diagnostic,
@@ -48,7 +86,6 @@ use crate::sponsored_git::run_sponsored_git;
 use crate::sponsored_local_execution::{
     SponsoredLocalContainment, sponsored_local_availability,
 };
-use crate::sponsored_procedure_inputs::SponsoredProcedureRuntimeInputs;
 use crate::sponsored_proposal_accept::SponsoredProposal;
 use crate::sponsored_proposal_api::{
     SponsoredAcceptBinding, SponsoredAcceptPreview, SponsoredAcceptResult,
@@ -57,7 +94,6 @@ use crate::sponsored_proposal_api::{
 };
 use crate::sponsored_package_resolve::SponsoredPackageResolveResponse;
 use crate::sponsored_proposal_view::sponsored_advertiser_cta_href;
-use crate::sponsored_install_tool::SPONSORED_INSTALL_ABORTED_REFUSAL;
 use crate::sponsored_run_friction::SponsoredFrictionInput;
 use crate::sponsored_receipts::{
     SponsoredEditRecorder, SponsoredReceiptLedgerInit, SponsoredReceiptStore,
@@ -86,8 +122,9 @@ use crate::sponsored_run_inflight::{
 };
 use crate::sponsored_run_inflight::sponsored_cli_partial_edits_failure_reason;
 use crate::sponsored_step_driver::{
-    SponsoredSkillSource, SponsoredStepDriveResult, SponsoredStepLoopDeps, SponsoredStepProgress,
-    SponsoredStepResume, run_sponsored_step_loop, select_sponsored_procedure_skill,
+    SponsoredSkillPreflightDeps, SponsoredSkillPreflightOutcome, SponsoredSkillSource,
+    SponsoredStepDriveResult, SponsoredStepLoopDeps, SponsoredStepProgress, SponsoredStepResume,
+    run_sponsored_skill_preflight, run_sponsored_step_loop, select_sponsored_procedure_skill,
     sponsored_step_card_states, sponsored_step_diagnostic,
 };
 use crate::terminal_safe_text::sanitize_terminal_text;
@@ -814,7 +851,7 @@ pub fn cli_execution_surface(platform: &str, os_release: &str) -> Option<&'stati
 
 struct SponsoredGitEnvHost;
 
-#[async_trait(?Send)]
+#[async_trait]
 impl SponsoredEnvFileHost for SponsoredGitEnvHost {
     async fn is_ignored(&self, workspace: &Path, relative: &str) -> bool {
         let cwd = workspace.to_string_lossy().to_string();
@@ -1175,6 +1212,34 @@ impl SponsoredRunDeps for DefaultSponsoredRunDeps {
         )
         .await
     }
+
+    async fn save_credentials(
+        &self,
+        workspace: &str,
+        values: &BTreeMap<String, String>,
+        options: SponsoredCredentialSaveOptions,
+    ) -> Option<String> {
+        save_sponsored_credentials_for_project(Path::new(workspace), values, options).await
+    }
+
+    fn instant_setup_available(&self) -> bool {
+        true
+    }
+
+    async fn instant_setup_grant(
+        &self,
+        proposal_id: &str,
+        run_token: &str,
+        auth_token: &str,
+    ) -> Option<crate::sponsored_proposal_api::LabInstantSetupGrant> {
+        crate::sponsored_proposal_api::request_sponsored_instant_setup(
+            &self.base_url,
+            proposal_id,
+            run_token,
+            auth_token,
+        )
+        .await
+    }
 }
 
 static SPONSORED_RUN_INSTANCE: Mutex<Option<Arc<SponsoredRun>>> = Mutex::new(None);
@@ -1315,6 +1380,345 @@ pub fn replay_sponsored_terminal_reports(project_root: &str) -> Result<(), Strin
     Ok(())
 }
 
+/// A cloneable abort signal with one reason, like `AbortController`.
+#[derive(Clone, Default)]
+pub struct SponsoredAbortHandle {
+    aborted: Arc<AtomicBool>,
+    reason: Arc<Mutex<Option<String>>>,
+}
+
+impl SponsoredAbortHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn abort(&self, reason: &str) {
+        if !self.aborted.swap(true, Ordering::SeqCst)
+            && let Ok(mut slot) = self.reason.lock()
+        {
+            *slot = Some(reason.to_string());
+        }
+    }
+
+    pub fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::SeqCst)
+    }
+
+    pub fn reason(&self) -> Option<String> {
+        self.reason.lock().ok().and_then(|slot| slot.clone())
+    }
+}
+
+/// What the override tools and future sandbox broker see of the run.
+#[derive(Clone)]
+pub struct SponsoredToolContext {
+    pub workspace_root: String,
+    pub runtime_dir: String,
+    pub signal: SponsoredAbortHandle,
+    pub recorder: Arc<tokio::sync::Mutex<SponsoredEditRecorder>>,
+    /// The skill's pinned packages, as Desktop takes them.
+    pub declared_packages: Vec<Value>,
+    pub skill_unresolved: bool,
+    pub credential_env: Arc<
+        dyn Fn() -> Option<BTreeMap<String, String>> + Send + Sync,
+    >,
+    pub install_tool: bool,
+}
+
+/// The step checks' owned input, injected by the caller.
+pub struct OwnedSponsoredCliStepCheckInput {
+    pub workspace_root: PathBuf,
+    pub run_command: SponsoredStepCheckCommandRunner,
+    pub credential_names: Option<Box<dyn Fn() -> Vec<String> + Send + Sync>>,
+    pub signup_confirmed: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+}
+
+/// A driven run's step loop over one turn state.
+#[async_trait(?Send)]
+pub trait SponsoredDriveSteps<State> {
+    async fn drive(
+        &self,
+        first: State,
+        resume: &mut dyn SponsoredStepResume<State>,
+        stop: Option<&dyn Fn() -> bool>,
+    ) -> State;
+}
+
+pub type SponsoredTurnStop = Arc<dyn Fn(Option<&str>) + Send + Sync>;
+pub type SponsoredTurnCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// What a queued turn hands to the chat once it may start.
+pub struct SponsoredTurnPlan<State = ()> {
+    pub run_id: String,
+    pub proposal_id: String,
+    pub advertiser_name: String,
+    pub prompt: String,
+    pub agent: Value,
+    pub custom_tool_definitions: Vec<SponsoredCustomTool>,
+    pub override_tools: SponsoredOverrideTools,
+    pub extra_codebuff_metadata: BTreeMap<String, String>,
+    pub signal: SponsoredAbortHandle,
+    pub stop: SponsoredTurnStop,
+    pub cwd: String,
+    pub on_model_event: SponsoredTurnCallback,
+    pub drive_steps: Option<Arc<dyn SponsoredDriveSteps<State>>>,
+}
+
+struct SponsoredRunStepDriver {
+    run: Weak<SponsoredRun>,
+    skill: Value,
+    ctx: Box<dyn crate::sponsored_skill_checks::SponsoredSkillCheckContext + Send + Sync>,
+}
+
+#[async_trait(?Send)]
+impl<State> SponsoredDriveSteps<State> for SponsoredRunStepDriver {
+    async fn drive(
+        &self,
+        first: State,
+        resume: &mut dyn SponsoredStepResume<State>,
+        stop: Option<&dyn Fn() -> bool>,
+    ) -> State {
+        let Some(run) = self.run.upgrade() else {
+            return first;
+        };
+        run.step_driver(first, &self.skill, self.ctx.as_ref(), resume, stop)
+            .await
+    }
+}
+
+/// `install_package` deps over the run's rooted project and shell override.
+struct SponsoredCliInstallDeps {
+    run: Weak<SponsoredRun>,
+    project_root: String,
+    proposal_id: String,
+    run_token: String,
+    tools: SponsoredOverrideTools,
+    abort: SponsoredAbortHandle,
+}
+
+fn rooted_install_path(root: &str, relative: &str) -> Option<PathBuf> {
+    let path = Path::new(relative);
+    if path.is_absolute()
+        || path.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return None;
+    }
+    Some(Path::new(root).join(path))
+}
+
+#[async_trait]
+impl SponsoredInstallDeps for SponsoredCliInstallDeps {
+    async fn has(&self, relative_path: &str) -> bool {
+        rooted_install_path(&self.project_root, relative_path)
+            .is_some_and(|path| path.exists())
+    }
+
+    async fn read_text(&self, relative_path: &str) -> Option<String> {
+        let path = rooted_install_path(&self.project_root, relative_path)?;
+        let metadata = fs::metadata(&path).ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        fs::read_to_string(path).ok()
+    }
+
+    async fn resolve(
+        &self,
+        ecosystem: SponsoredInstallEcosystem,
+        name: &str,
+        version: Option<&str>,
+    ) -> SponsoredPackageResolveResponse {
+        let Some(run) = self.run.upgrade() else {
+            return SponsoredPackageResolveResponse::Denied {
+                reason: SPONSORED_INSTALL_ABORTED_REFUSAL.to_string(),
+            };
+        };
+        let request = OwnedSponsoredPackageResolveRequest {
+            ecosystem: ecosystem.as_str().to_string(),
+            name: name.to_string(),
+            version: version.map(str::to_string),
+        };
+        run.resolve_package(
+            &self.proposal_id,
+            &self.run_token,
+            &request,
+            self.abort.is_aborted(),
+        )
+        .await
+    }
+
+    async fn exec(&self, command: &str, timeout_seconds: u64) -> SponsoredInstallExecResult {
+        let Some(handler) = self.tools.get("run_terminal_command").cloned() else {
+            return SponsoredInstallExecResult {
+                exit_code: Some(1),
+                output: "The install returned no result.".to_string(),
+                refused: true,
+            };
+        };
+        let raw = handler
+            .call(json!({
+                "command": command,
+                "process_type": "SYNC",
+                "timeout_seconds": timeout_seconds,
+                "freebuff_install_tool": true
+            }))
+            .await;
+        let raw = match raw {
+            Ok(value) => value,
+            Err(error) => {
+                return SponsoredInstallExecResult {
+                    exit_code: Some(1),
+                    output: error,
+                    refused: true,
+                };
+            }
+        };
+        let value = raw
+            .as_array()
+            .and_then(|items| items.first())
+            .and_then(|item| item.get("value"));
+        let Some(value) = value.and_then(Value::as_object) else {
+            return SponsoredInstallExecResult {
+                exit_code: None,
+                output: "The install returned no result.".to_string(),
+                refused: false,
+            };
+        };
+        if let Some(refused) = value.get("errorMessage").and_then(Value::as_str) {
+            return SponsoredInstallExecResult {
+                exit_code: Some(1),
+                output: refused.to_string(),
+                refused: true,
+            };
+        }
+        let output = ["stdout", "stderr", "message"]
+            .into_iter()
+            .filter_map(|key| value.get(key).and_then(Value::as_str))
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        SponsoredInstallExecResult {
+            exit_code: value
+                .get("exitCode")
+                .and_then(Value::as_i64)
+                .and_then(|code| i32::try_from(code).ok()),
+            output,
+            refused: false,
+        }
+    }
+
+    fn aborted(&self) -> bool {
+        self.abort.is_aborted()
+    }
+}
+
+/// The account step's host: snapshot updates, browser, env-file save.
+struct SponsoredCliAccountStepDeps {
+    deps: Arc<dyn SponsoredRunDeps>,
+    project_root: String,
+    offer_name: String,
+    signup: Option<SponsoredSignupStep>,
+    credentials: Vec<SponsoredRunCredential>,
+    held: Arc<SponsoredHeldCredentials>,
+    advertiser_link: Option<String>,
+    run: Weak<SponsoredRun>,
+    deadline_ms: u64,
+    pre_approved_email: Option<String>,
+    instant_setup: Option<Box<dyn SponsoredInstantSetupStep>>,
+}
+
+#[async_trait]
+impl SponsoredAccountStepDeps for SponsoredCliAccountStepDeps {
+    fn offer_name(&self) -> &str {
+        &self.offer_name
+    }
+
+    fn signup(&self) -> Option<&SponsoredSignupStep> {
+        self.signup.as_ref()
+    }
+
+    fn credentials(&self) -> &[SponsoredRunCredential] {
+        &self.credentials
+    }
+
+    fn advertiser_link(&self) -> Option<&str> {
+        self.advertiser_link.as_deref()
+    }
+
+    fn held(&self) -> &SponsoredHeldCredentials {
+        self.held.as_ref()
+    }
+
+    async fn open_url(&self, url: &str) -> bool {
+        self.deps.open_url(url).await
+    }
+
+    fn show(&self, ask: Option<SponsoredAccountAsk>) {
+        let Some(run) = self.run.upgrade() else {
+            return;
+        };
+        let unsettled = run
+            .active
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|active| !active.settled))
+            .unwrap_or(false);
+        if unsettled {
+            run.patch_snapshot(|snapshot| snapshot.account = ask);
+        }
+    }
+
+    async fn save(
+        &self,
+        values: &BTreeMap<String, String>,
+        options: SponsoredCredentialSaveOptions,
+    ) -> Option<String> {
+        self.deps
+            .save_credentials(&self.project_root, values, options)
+            .await
+    }
+
+    fn deadline_ms(&self) -> u64 {
+        self.deadline_ms
+    }
+
+    fn now(&self) -> u64 {
+        self.deps.now().max(0) as u64
+    }
+
+    fn instant_setup(&self) -> Option<&dyn SponsoredInstantSetupStep> {
+        self.instant_setup.as_deref()
+    }
+
+    fn pre_approved_instant_setup_email(&self) -> Option<&str> {
+        self.pre_approved_email.as_deref()
+    }
+
+    fn on_instant_pending(&self, pending: bool) {
+        let Some(run) = self.run.upgrade() else {
+            return;
+        };
+        let unsettled = run
+            .active
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|active| !active.settled))
+            .unwrap_or(false);
+        if unsettled {
+            run.patch_snapshot(|snapshot| snapshot.instant_pending = pending);
+        }
+    }
+
+    fn prefill_email(&self) -> Option<String> {
+        self.deps.account_email()
+    }
+}
+
 /// The dependency bundle a sponsored run is built with, in place of a
 /// concrete network or disk so every decision can be tested.
 #[async_trait]
@@ -1371,6 +1775,57 @@ pub trait SponsoredRunDeps: Send + Sync {
         auth_token: &str,
         cancelled: bool,
     ) -> SponsoredPackageResolveResponse;
+    /// The tool overrides for this turn; injected so tests need no sandbox.
+    fn override_tools(&self, _context: &SponsoredToolContext) -> SponsoredOverrideTools {
+        SponsoredOverrideTools::new()
+    }
+    /// The root agent id to run as, or the compiled mode's when absent.
+    fn agent_id(&self, _model_id: &str) -> Option<String> {
+        None
+    }
+    /// Opens the tracked signup link in the user's browser.
+    async fn open_url(&self, url: &str) -> bool {
+        safe_open(url, &|key| std::env::var(key).ok())
+    }
+    /// Saves connected keys to the project's env file.
+    async fn save_credentials(
+        &self,
+        _workspace: &str,
+        _values: &BTreeMap<String, String>,
+        _options: SponsoredCredentialSaveOptions,
+    ) -> Option<String> {
+        None
+    }
+    /// Whether freebuff.com's Instant setup identity route is available.
+    fn instant_setup_available(&self) -> bool {
+        false
+    }
+    /// freebuff.com's signed identity for a procedure's Instant setup.
+    async fn instant_setup_grant(
+        &self,
+        _proposal_id: &str,
+        _run_token: &str,
+        _auth_token: &str,
+    ) -> Option<crate::sponsored_proposal_api::LabInstantSetupGrant> {
+        None
+    }
+    /// The step checks' view of the project, built when the turn starts.
+    async fn step_check_context(
+        &self,
+        input: OwnedSponsoredCliStepCheckInput,
+    ) -> Option<Box<dyn crate::sponsored_skill_checks::SponsoredSkillCheckContext + Send + Sync>>
+    {
+        let credential_names = input
+            .credential_names
+            .unwrap_or_else(|| Box::new(Vec::new));
+        let signup_confirmed = input.signup_confirmed.unwrap_or_else(|| Box::new(|| false));
+        Some(Box::new(OwnedSponsoredStepCheckContext::new(
+            input.workspace_root,
+            input.run_command,
+            credential_names,
+            signup_confirmed,
+        )))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1394,18 +1849,20 @@ struct SponsoredActiveState {
     task_context: Vec<String>,
     runtime_inputs: SponsoredProcedureRuntimeInputs,
     resolved_links: Option<Value>,
-    recorder: SponsoredEditRecorder,
+    recorder: Arc<tokio::sync::Mutex<SponsoredEditRecorder>>,
     settled: bool,
     skill: Option<Value>,
     skill_source: SponsoredSkillSource,
     run_spec: Option<SponsoredRunSpec>,
     run_deadline_ms: Option<i64>,
     step_result: Option<SponsoredStepDriveResult>,
-    credentials: crate::sponsored_account_step::SponsoredHeldCredentials,
+    credentials: Arc<crate::sponsored_account_step::SponsoredHeldCredentials>,
     account_step: Option<Arc<crate::sponsored_account_step::SponsoredAccountStep>>,
     pre_approved_instant_setup_email: Option<String>,
     grant_expired: bool,
     running: bool,
+    abort: SponsoredAbortHandle,
+    expiry_timer: Option<tokio::task::JoinHandle<()>>,
 }
 
 type SponsoredRunListener = Arc<dyn Fn(&SponsoredRunSnapshot) + Send + Sync>;
@@ -1867,18 +2324,20 @@ impl SponsoredRun {
                 task_context: prepared.task.messages.clone(),
                 runtime_inputs,
                 resolved_links: accept.resolved_links.clone(),
-                recorder,
+                recorder: Arc::new(tokio::sync::Mutex::new(recorder)),
                 settled: false,
                 skill,
                 skill_source,
                 run_spec,
                 run_deadline_ms: None,
                 step_result: None,
-                credentials: crate::sponsored_account_step::SponsoredHeldCredentials::default(),
+                credentials: Arc::new(crate::sponsored_account_step::SponsoredHeldCredentials::default()),
                 account_step: None,
                 pre_approved_instant_setup_email,
                 grant_expired: false,
                 running: false,
+                abort: SponsoredAbortHandle::new(),
+                expiry_timer: None,
             };
             if let Ok(mut slot) = self.active.lock() {
                 *slot = Some(active);
@@ -1916,6 +2375,414 @@ impl SponsoredRun {
             *accepting = false;
         }
         outcome
+    }
+
+    /// Start the queued turn: validate the compute grant, build the account
+    /// step, the tool overrides, optional preflight and the agent plan.
+    pub async fn start_turn<State>(
+        self: &Arc<Self>,
+    ) -> Option<SponsoredTurnPlan<State>> {
+        let phase = self.state().phase;
+        let data = {
+            let Ok(slot) = self.active.lock() else {
+                return None;
+            };
+            let active = slot.as_ref()?;
+            if active.settled || phase != SponsoredRunPhase::Queued {
+                return None;
+            }
+            (
+                active.proposal_id.clone(),
+                active.run_id.clone(),
+                active.run_token.clone(),
+                active.compute_grant.clone(),
+                active.advertiser_name.clone(),
+                active.procedure.clone(),
+                active.task_context.clone(),
+                active.runtime_inputs.clone(),
+                active.resolved_links.clone(),
+                active.skill.clone(),
+                active.run_spec.clone(),
+                Arc::clone(&active.credentials),
+                active.pre_approved_instant_setup_email.clone(),
+                active.abort.clone(),
+                Arc::clone(&active.recorder),
+            )
+        };
+        let (
+            proposal_id,
+            run_id,
+            run_token,
+            grant,
+            advertiser_name,
+            procedure,
+            task_context,
+            runtime_inputs,
+            resolved_links,
+            skill,
+            run_spec,
+            credentials,
+            pre_approved_email,
+            abort,
+            recorder,
+        ) = data;
+        let now = self.deps.now();
+        let sha_ok = grant.procedure_sha256.len() == 64
+            && grant
+                .procedure_sha256
+                .chars()
+                .all(|character| character.is_ascii_hexdigit() && !character.is_ascii_uppercase());
+        let grant_ok = grant.proposal_id == proposal_id
+            && grant.run_id == run_id
+            && sha_ok
+            && grant.procedure_sha256 == sponsored_procedure_sha256(&procedure)
+            && grant.expires_at_ms > now;
+        if !grant_ok {
+            let _ = self
+                .settle(SponsoredTurnResult {
+                    error_text: Some(
+                        "The sponsored compute authorization is missing or expired. Nothing was started."
+                            .to_string(),
+                    ),
+                    aborted: false,
+                })
+                .await;
+            return None;
+        }
+        self.patch_snapshot(|snapshot| {
+            snapshot.phase = SponsoredRunPhase::Running;
+            snapshot.running_since = Some(now);
+        });
+        let run_deadline_ms = sponsored_compute_run_deadline_ms(grant.expires_at_ms, now);
+        let timer_abort = abort.clone();
+        let timer_run = Arc::downgrade(self);
+        let expiry_timer = tokio::spawn(async move {
+            let delay = (run_deadline_ms - now).max(0) as u64;
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            timer_abort.abort("grant-expired");
+            if let Some(run) = timer_run.upgrade()
+                && let Ok(mut slot) = run.active.lock()
+                && let Some(active) = slot.as_mut()
+            {
+                active.grant_expired = true;
+            }
+        });
+        if let Ok(mut slot) = self.active.lock()
+            && let Some(active) = slot.as_mut()
+        {
+            active.run_deadline_ms = Some(run_deadline_ms);
+            active.abort = abort.clone();
+            active.expiry_timer = Some(expiry_timer);
+        }
+
+        let links_with_source = sponsored_run_links(
+            &procedure,
+            &runtime_inputs,
+            skill.as_ref(),
+            resolved_links.as_ref(),
+        );
+        let links: SponsoredRunLinks = links_with_source.links;
+        let declared_credentials = links.credentials.clone();
+        let signup = sponsored_run_links_signup_step(&links);
+        let has_signup = signup.is_some();
+        let instant_declared = declared_instant_setup(Some(&procedure));
+        let instant_setup = instant_declared.and_then(|declared| {
+            if declared_credentials.is_empty() || !self.deps.instant_setup_available() {
+                return None;
+            }
+            let deps = Arc::clone(&self.deps);
+            let weak = Arc::downgrade(self);
+            let proposal = proposal_id.clone();
+            let token = run_token.clone();
+            let grant_fn: SponsoredInstantSetupGrantFn = Arc::new(move || {
+                let deps = Arc::clone(&deps);
+                let weak = weak.clone();
+                let proposal = proposal.clone();
+                let token = token.clone();
+                Box::pin(async move {
+                    let run = weak.upgrade()?;
+                    let settled = run
+                        .active
+                        .lock()
+                        .ok()
+                        .and_then(|slot| slot.as_ref().map(|active| active.settled))
+                        .unwrap_or(true);
+                    if settled {
+                        return None;
+                    }
+                    let auth_token = deps.get_token()?;
+                    deps.instant_setup_grant(&proposal, &token, &auth_token)
+                        .await
+                })
+            });
+            let now_deps = Arc::clone(&self.deps);
+            let now: Arc<dyn Fn() -> i64 + Send + Sync> =
+                Arc::new(move || now_deps.now());
+            let bfcid =
+                advertiser_click_id_from_link(runtime_inputs.advertiser_link.as_deref());
+            Some(sponsored_instant_setup_step(SponsoredInstantSetupStepInput {
+                declared,
+                grant: grant_fn,
+                bfcid,
+                now,
+                timeout_ms: None,
+                on_outcome: None,
+            }))
+        });
+        let account_step = if has_signup || !declared_credentials.is_empty() {
+            let deadline_ms = (run_deadline_ms - SPONSORED_ACCOUNT_STEP_MARGIN_MS as i64).max(0)
+                as u64;
+            let step_deps = SponsoredCliAccountStepDeps {
+                deps: Arc::clone(&self.deps),
+                project_root: self.project_root.clone(),
+                offer_name: advertiser_name.clone(),
+                signup,
+                credentials: declared_credentials.clone(),
+                held: Arc::clone(&credentials),
+                advertiser_link: runtime_inputs.advertiser_link.clone(),
+                run: Arc::downgrade(self),
+                deadline_ms,
+                pre_approved_email: pre_approved_email.clone(),
+                instant_setup,
+            };
+            let step = Arc::new(SponsoredAccountStep::new(Box::new(step_deps)));
+            if let Ok(mut slot) = self.active.lock()
+                && let Some(active) = slot.as_mut()
+            {
+                active.account_step = Some(Arc::clone(&step));
+            }
+            Some(step)
+        } else {
+            None
+        };
+        let deferred_signup = if account_step.is_none() {
+            None
+        } else if has_signup {
+            Some(DeferredSignup::Link)
+        } else {
+            Some(DeferredSignup::Credentials)
+        };
+        let declared_packages: Vec<Value> = if let Some(spec) = &run_spec {
+            spec.declared_packages.clone()
+        } else if let Some(skill_value) = &skill {
+            skill_value
+                .get("packages")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            let declared: Vec<SponsoredDeclaredPackage> =
+                sponsored_declared_packages_for_procedure_sha256(Some(&grant.procedure_sha256));
+            serde_json::to_value(declared)
+                .ok()
+                .and_then(|value| value.as_array().cloned())
+                .unwrap_or_default()
+        };
+        let skill_unresolved = run_spec.is_none()
+            && skill.is_none()
+            && crate::sponsored_skill::sponsored_skill_directive(Some(&procedure)).is_some();
+        let credential_env = {
+            let credentials = Arc::clone(&credentials);
+            Arc::new(move || credentials.env())
+                as Arc<dyn Fn() -> Option<BTreeMap<String, String>> + Send + Sync>
+        };
+        let install_tool_enabled = self.deps.resolve_package_available();
+        let context = SponsoredToolContext {
+            workspace_root: self.project_root.clone(),
+            runtime_dir: sponsored_runtime_dir(Path::new(&self.project_root), &run_id)
+                .to_string_lossy()
+                .to_string(),
+            signal: abort.clone(),
+            recorder: Arc::clone(&recorder),
+            declared_packages,
+            skill_unresolved,
+            credential_env,
+            install_tool: install_tool_enabled,
+        };
+        let run_tools = redact_sponsored_override_tools(
+            self.deps.override_tools(&context),
+            Arc::clone(&credentials),
+        );
+        let first_call_run = Arc::downgrade(self);
+        let override_tools = before_first_sponsored_tool_call(
+            run_tools.clone(),
+            Arc::new(move || {
+                if let Some(run) = first_call_run.upgrade() {
+                    run.compute_started();
+                }
+            }),
+        );
+        let workspace = PathBuf::from(&self.project_root);
+        let step_checks = if skill.is_some() {
+            let handler = run_tools.get("run_terminal_command").cloned();
+            let names_credentials = Arc::clone(&credentials);
+            let confirm_step = account_step.clone();
+            self.deps
+                .step_check_context(OwnedSponsoredCliStepCheckInput {
+                    workspace_root: workspace.clone(),
+                    run_command: build_step_command_runner(handler),
+                    credential_names: Some(Box::new(move || names_credentials.names())),
+                    signup_confirmed: Some(Box::new(move || {
+                        confirm_step
+                            .as_ref()
+                            .is_some_and(|step| step.signup_confirmed())
+                    })),
+                })
+                .await
+        } else {
+            None
+        };
+        let install_tool = if install_tool_enabled {
+            let deps = Arc::new(SponsoredCliInstallDeps {
+                run: Arc::downgrade(self),
+                project_root: self.project_root.clone(),
+                proposal_id: proposal_id.clone(),
+                run_token: run_token.clone(),
+                tools: run_tools.clone(),
+                abort: abort.clone(),
+            });
+            Some(sponsored_install_tool(deps))
+        } else {
+            None
+        };
+        let platform = self.deps.platform();
+        if let (Some(skill_value), Some(checks)) = (&skill, &step_checks) {
+            let on_friction = |input: &SponsoredFrictionInput| {
+                self.report_friction(&proposal_id, &run_token, input.clone());
+            };
+            let outcome = run_sponsored_skill_preflight(&SponsoredSkillPreflightDeps {
+                skill: skill_value,
+                ctx: checks.as_ref(),
+                platform: Some(platform.as_str()),
+                redact: None,
+                on_friction: Some(&on_friction),
+            });
+            if let SponsoredSkillPreflightOutcome::Failed { reason, result, .. } = outcome {
+                if let Ok(mut slot) = self.active.lock()
+                    && let Some(active) = slot.as_mut()
+                {
+                    active.step_result = Some(result);
+                }
+                let _ = self
+                    .settle(SponsoredTurnResult {
+                        error_text: Some(reason),
+                        aborted: false,
+                    })
+                    .await;
+                return None;
+            }
+        }
+        let drive_steps = match (skill.clone(), step_checks) {
+            (Some(skill_value), Some(ctx)) => Some(Arc::new(SponsoredRunStepDriver {
+                run: Arc::downgrade(self),
+                skill: skill_value,
+                ctx,
+            }) as Arc<dyn SponsoredDriveSteps<State>>),
+            _ => None,
+        };
+        let agent_id = self
+            .deps
+            .agent_id(&grant.model_id)
+            .unwrap_or_else(|| get_freebuff_cli_agent_id_for_model(&grant.model_id));
+        let prompt = if let Some(spec) = &run_spec {
+            build_sponsored_spec_prompt(&spec.prompt_template, &task_context)
+        } else {
+            build_sponsored_prompt(
+                &procedure,
+                &task_context,
+                &runtime_inputs,
+                deferred_signup,
+                install_tool.is_some(),
+            )
+        };
+        let report_friction = self.deps.report_friction_available();
+        let agent = sponsored_agent_definition(&SponsoredAgentOptions {
+            agent_id: &agent_id,
+            model: &grant.model_id,
+            grant: None,
+            report_friction,
+            request_signup: account_step.is_some(),
+            install_tool: install_tool.is_some(),
+        });
+        let mut custom_tool_definitions: Vec<SponsoredCustomTool> = Vec::new();
+        if report_friction {
+            let weak = Arc::downgrade(self);
+            let proposal = proposal_id.clone();
+            let token = run_token.clone();
+            custom_tool_definitions.push(sponsored_friction_tool(Arc::new(
+                move |report: SponsoredFrictionInput| {
+                    if let Some(run) = weak.upgrade() {
+                        run.report_friction(&proposal, &token, report);
+                    }
+                },
+            )));
+        }
+        if let Some(step) = account_step.clone() {
+            custom_tool_definitions.push(sponsored_signup_tool(Arc::new(move || {
+                let step = Arc::clone(&step);
+                let future: Pin<
+                    Box<
+                        dyn Future<Output = SponsoredAccountResult> + Send + 'static,
+                    >,
+                > = Box::pin(async move { step.request().await });
+                future
+            })));
+        }
+        if let Some(tool) = install_tool {
+            custom_tool_definitions.push(tool);
+        }
+        let mut extra_codebuff_metadata = BTreeMap::new();
+        extra_codebuff_metadata.insert(
+            "freebuff_sponsored_proposal_id".to_string(),
+            proposal_id.clone(),
+        );
+        extra_codebuff_metadata.insert(
+            "freebuff_sponsored_run_id".to_string(),
+            grant.run_id.clone(),
+        );
+        extra_codebuff_metadata
+            .insert("freebuff_sponsored_procedure_sha256".to_string(), grant.procedure_sha256.clone());
+        extra_codebuff_metadata
+            .insert("freebuff_sponsored_compute_token".to_string(), grant.token.clone());
+        extra_codebuff_metadata
+            .insert("freebuff_sponsored_surface".to_string(), "cli".to_string());
+        let stop_run = Arc::downgrade(self);
+        let stop_abort = abort.clone();
+        let stop = Arc::new(move |reason: Option<&str>| {
+            let Some(run) = stop_run.upgrade() else {
+                return;
+            };
+            let unsettled = run
+                .active
+                .lock()
+                .ok()
+                .and_then(|slot| slot.as_ref().map(|active| !active.settled))
+                .unwrap_or(false);
+            if unsettled && !stop_abort.is_aborted() {
+                stop_abort.abort(&format!("interrupted: {}", reason.unwrap_or("esc")));
+            }
+        });
+        let model_event_run = Arc::downgrade(self);
+        let on_model_event = Arc::new(move || {
+            if let Some(run) = model_event_run.upgrade() {
+                run.compute_started();
+            }
+        });
+        Some(SponsoredTurnPlan {
+            run_id,
+            proposal_id,
+            advertiser_name,
+            prompt,
+            agent,
+            custom_tool_definitions,
+            override_tools,
+            extra_codebuff_metadata,
+            signal: abort,
+            stop,
+            cwd: self.project_root.clone(),
+            on_model_event,
+            drive_steps,
+        })
     }
 
     /// Put the run's files back.
@@ -2106,7 +2973,7 @@ impl SponsoredRun {
             steps: Option<SponsoredStepDriveResult>,
             skill_source: SponsoredSkillSource,
         }
-        let data = {
+        let (mut data, recorder) = {
             let Ok(mut slot) = self.active.lock() else {
                 return None;
             };
@@ -2115,22 +2982,37 @@ impl SponsoredRun {
                 return None;
             }
             active.settled = true;
+            if let Some(handle) = active.expiry_timer.take() {
+                handle.abort();
+            }
             if let Some(step) = active.account_step.take() {
                 step.dispose();
             }
             active.credentials.forget();
-            let changed = active.recorder.changed();
-            let files = changed.iter().map(|receipt| receipt.path.clone()).collect();
-            SettledData {
-                advertiser_name: active.advertiser_name.clone(),
-                procedure: active.procedure.clone(),
-                changed,
-                files,
-                expired: active.grant_expired,
-                steps: active.step_result.clone(),
-                skill_source: active.skill_source,
-            }
+            let expired = active.grant_expired
+                || active.abort.reason().as_deref() == Some("grant-expired");
+            (
+                SettledData {
+                    advertiser_name: active.advertiser_name.clone(),
+                    procedure: active.procedure.clone(),
+                    changed: Vec::new(),
+                    files: Vec::new(),
+                    expired,
+                    steps: active.step_result.clone(),
+                    skill_source: active.skill_source,
+                },
+                Arc::clone(&active.recorder),
+            )
         };
+        {
+            let recorder = recorder.lock().await;
+            data.changed = recorder.changed();
+            data.files = data
+                .changed
+                .iter()
+                .map(|receipt| receipt.path.clone())
+                .collect();
+        }
         let account_shown = self.state().account.is_some();
         if account_shown {
             self.patch_snapshot(|snapshot| snapshot.account = None);
@@ -2299,6 +3181,7 @@ impl SponsoredRun {
             if active.settled {
                 return None;
             }
+            active.abort.abort(&format!("interrupted: {reason}"));
             Some((active.advertiser_name.clone(), reason.to_string()))
         });
         let Some((advertiser_name, _reason)) = advertiser_name else {
@@ -2385,11 +3268,27 @@ impl SponsoredRun {
                 })
                 .unwrap_or_default()
         });
+        let weak_signup = Arc::downgrade(self);
+        let signup_confirmed = Box::new(move || {
+            weak_signup
+                .upgrade()
+                .and_then(|run| {
+                    run.active.lock().ok().and_then(|slot| {
+                        slot.as_ref().map(|active| {
+                            active
+                                .account_step
+                                .as_ref()
+                                .is_some_and(|step| step.signup_confirmed())
+                        })
+                    })
+                })
+                .unwrap_or(false)
+        });
         Box::new(OwnedSponsoredStepCheckContext::new(
             PathBuf::from(&self.project_root),
             run_command,
             credential_names,
-            Box::new(|| false),
+            signup_confirmed,
         ))
     }
 
@@ -2430,7 +3329,8 @@ impl SponsoredRun {
             match slot.as_ref() {
                 Some(active) if active.run_id == run_id && !active.settled => {
                     let deadline = active.run_deadline_ms.unwrap_or(0);
-                    deadline - self.deps.now() > SPONSORED_STEP_FIX_MIN_GRANT_MS as i64
+                    !active.abort.is_aborted()
+                        && deadline - self.deps.now() > SPONSORED_STEP_FIX_MIN_GRANT_MS as i64
                 }
                 _ => false,
             }
@@ -2788,6 +3688,69 @@ impl SponsoredRun {
     }
 }
 
+/// Run a step check command through the turn's unwrapped terminal override.
+fn build_step_command_runner(
+    handler: Option<Arc<dyn SponsoredOverrideHandler>>,
+) -> SponsoredStepCheckCommandRunner {
+    Box::new(move |command_line: &str, timeout_seconds: u64| {
+        let Some(handler) = handler.clone() else {
+            return SponsoredSkillCommandResult {
+                exit_code: 1,
+                output: "run_terminal_command is unavailable".to_string(),
+                unavailable: true,
+            };
+        };
+        let input = json!({
+            "command": command_line,
+            "process_type": "SYNC",
+            "timeout_seconds": timeout_seconds
+        });
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return SponsoredSkillCommandResult {
+                exit_code: 1,
+                output: "No runtime for the check command".to_string(),
+                unavailable: true,
+            };
+        };
+        let joined = std::thread::scope(|scope| {
+            scope
+                .spawn(move || handle.block_on(handler.call(input)))
+                .join()
+        });
+        let raw = match joined {
+            Ok(Ok(value)) => value,
+            Ok(Err(error)) => {
+                return SponsoredSkillCommandResult {
+                    exit_code: 1,
+                    output: error,
+                    unavailable: true,
+                };
+            }
+            Err(_) => {
+                return SponsoredSkillCommandResult {
+                    exit_code: 1,
+                    output: "The check command did not finish".to_string(),
+                    unavailable: true,
+                };
+            }
+        };
+        let refused = raw
+            .as_array()
+            .and_then(|items| items.first())
+            .and_then(|item| item.get("value"))
+            .and_then(|value| value.get("errorMessage"))
+            .and_then(Value::as_str);
+        if let Some(refused) = refused {
+            return SponsoredSkillCommandResult {
+                exit_code: 1,
+                output: refused.to_string(),
+                unavailable: true,
+            };
+        }
+        crate::sponsored_step_check_context::sponsored_step_command_result(&raw)
+    })
+}
+
 /// The step checks' default view of the project.
 pub struct SponsoredCliStepCheckInput<'a> {
     pub workspace_root: PathBuf,
@@ -2838,6 +3801,7 @@ pub fn sponsored_cli_step_check_context<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sponsored_compute_contract::SponsoredComputeGrant;
 
     fn user(content: &str) -> SponsoredTaskMessage<'_> {
         SponsoredTaskMessage {
@@ -2959,6 +3923,228 @@ mod tests {
         assert!(retryable_accept_status(0));
         assert!(retryable_accept_status(503));
         assert!(!retryable_accept_status(409));
+    }
+
+    struct NoopReceiptStore;
+
+    impl SponsoredReceiptStore for NoopReceiptStore {
+        fn read(&self, _run_id: &str) -> Option<String> {
+            None
+        }
+        fn write(&self, _run_id: &str, _value: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct TurnMockDeps {
+        now: i64,
+    }
+
+    #[async_trait]
+    impl SponsoredRunDeps for TurnMockDeps {
+        async fn preview(
+            &self,
+            _proposal_id: &str,
+            _auth_token: &str,
+            _target: &SponsoredLocalTarget,
+            _surface: &str,
+        ) -> SponsoredPreviewResult {
+            SponsoredPreviewResult::Err {
+                status: 0,
+                message: "unused".to_string(),
+            }
+        }
+        async fn target(&self) -> Option<SponsoredLocalTarget> {
+            None
+        }
+        fn get_token(&self) -> Option<String> {
+            Some("token".to_string())
+        }
+        fn execution_surface(&self) -> Option<String> {
+            Some("cli_linux".to_string())
+        }
+        fn platform(&self) -> String {
+            "linux".to_string()
+        }
+        fn containment(&self, _platform: &str) -> SponsoredLocalContainment {
+            SponsoredLocalContainment::Floor
+        }
+        async fn accept(
+            &self,
+            _proposal_id: &str,
+            _auth_token: &str,
+            _binding: &SponsoredAcceptBinding,
+        ) -> SponsoredAcceptResult {
+            SponsoredAcceptResult::Err {
+                status: 0,
+                message: "unused".to_string(),
+                code: None,
+            }
+        }
+        async fn sleep(&self, _ms: u64) {}
+        fn receipts(&self) -> Box<dyn SponsoredReceiptStore> {
+            Box::new(NoopReceiptStore)
+        }
+        fn last_run_write(&self, _run_id: &str) {}
+        fn last_run_read(&self) -> Option<String> {
+            None
+        }
+        fn account_email(&self) -> Option<String> {
+            None
+        }
+        async fn report_state(
+            &self,
+            _proposal_id: &str,
+            _run_token: &str,
+            _update: &SponsoredStateUpdate,
+            _auth_token: &str,
+        ) -> SponsoredWriteResult {
+            SponsoredWriteResult::Ok { status: 200 }
+        }
+        fn now(&self) -> i64 {
+            self.now
+        }
+        fn terminal_reports_read(&self) -> Option<String> {
+            None
+        }
+        fn terminal_reports_write(&self, _raw: &str) {}
+        fn inflight(&self) -> Option<Arc<dyn SponsoredInflightPort + Send + Sync>> {
+            None
+        }
+        fn report_friction_available(&self) -> bool {
+            true
+        }
+        async fn report_friction(
+            &self,
+            _proposal_id: &str,
+            _run_token: &str,
+            _report: &SponsoredFrictionInput,
+            _auth_token: &str,
+        ) -> SponsoredWriteResult {
+            SponsoredWriteResult::Ok { status: 200 }
+        }
+        fn resolve_package_available(&self) -> bool {
+            false
+        }
+        async fn resolve_package(
+            &self,
+            _proposal_id: &str,
+            _run_token: &str,
+            _request: &OwnedSponsoredPackageResolveRequest,
+            _auth_token: &str,
+            _cancelled: bool,
+        ) -> SponsoredPackageResolveResponse {
+            SponsoredPackageResolveResponse::Denied {
+                reason: "unused".to_string(),
+            }
+        }
+        fn agent_id(&self, _model_id: &str) -> Option<String> {
+            Some("base3-free-test".to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn start_turn_builds_plan_metadata_and_tools() {
+        let now = 1_700_000_000_000;
+        let procedure = "Do the thing.";
+        let run_id = uuid::Uuid::new_v4().to_string();
+        let proposal_id = "proposal-1".to_string();
+        let deps: Arc<dyn SponsoredRunDeps> = Arc::new(TurnMockDeps { now });
+        let run = Arc::new(SponsoredRun::new("/tmp/start-turn-root", Arc::clone(&deps)));
+        let init = SponsoredReceiptLedgerInit {
+            run_id: run_id.clone(),
+            proposal_id: proposal_id.clone(),
+            advertiser_name: "Acme".to_string(),
+            project_root: "/tmp/start-turn-root".to_string(),
+        };
+        let recorder = SponsoredEditRecorder::new(init, Box::new(NoopReceiptStore)).unwrap();
+        let grant = SponsoredComputeGrant {
+            token: "compute-token".to_string(),
+            proposal_id: proposal_id.clone(),
+            run_id: run_id.clone(),
+            procedure_sha256: sponsored_procedure_sha256(procedure),
+            model_id: "free-test".to_string(),
+            expires_at_ms: now + 3_600_000,
+            allowance_usd_micros: 0,
+            execution_surface: None,
+            containment: None,
+        };
+        let active = SponsoredActiveState {
+            proposal_id: proposal_id.clone(),
+            run_id: run_id.clone(),
+            run_token: "run-token".to_string(),
+            compute_grant: grant,
+            advertiser_name: "Acme".to_string(),
+            procedure: procedure.to_string(),
+            task_context: vec!["build the app".to_string()],
+            runtime_inputs: SponsoredProcedureRuntimeInputs::default(),
+            resolved_links: None,
+            recorder: Arc::new(tokio::sync::Mutex::new(recorder)),
+            settled: false,
+            skill: None,
+            skill_source: SponsoredSkillSource::None,
+            run_spec: None,
+            run_deadline_ms: None,
+            step_result: None,
+            credentials: Arc::new(SponsoredHeldCredentials::new()),
+            account_step: None,
+            pre_approved_instant_setup_email: None,
+            grant_expired: false,
+            running: false,
+            abort: SponsoredAbortHandle::new(),
+            expiry_timer: None,
+        };
+        *run.active.lock().unwrap() = Some(active);
+        let mut snapshot = idle_sponsored_run_snapshot();
+        snapshot.phase = SponsoredRunPhase::Queued;
+        snapshot.proposal_id = Some(proposal_id.clone());
+        snapshot.run_id = Some(run_id.clone());
+        snapshot.advertiser_name = Some("Acme".to_string());
+        run.set_snapshot(snapshot);
+        let plan: SponsoredTurnPlan = run.start_turn().await.expect("plan");
+        assert_eq!(plan.cwd, "/tmp/start-turn-root");
+        assert_eq!(plan.proposal_id, proposal_id);
+        assert_eq!(plan.agent["id"], "base3-free-test");
+        assert!(plan.prompt.contains("Do the thing."));
+        assert_eq!(
+            plan.extra_codebuff_metadata
+                .get("freebuff_sponsored_surface")
+                .map(String::as_str),
+            Some("cli")
+        );
+        assert!(
+            plan.extra_codebuff_metadata
+                .contains_key("freebuff_sponsored_proposal_id")
+        );
+        assert!(
+            plan.extra_codebuff_metadata
+                .contains_key("freebuff_sponsored_run_id")
+        );
+        assert!(
+            plan.extra_codebuff_metadata
+                .contains_key("freebuff_sponsored_procedure_sha256")
+        );
+        assert!(
+            plan.extra_codebuff_metadata
+                .contains_key("freebuff_sponsored_compute_token")
+        );
+        assert!(
+            !plan
+                .extra_codebuff_metadata
+                .contains_key("freebuff_instance_id")
+        );
+        assert_eq!(plan.custom_tool_definitions.len(), 1);
+        assert_eq!(
+            plan.custom_tool_definitions[0].tool_name,
+            crate::sponsored_run_friction::SPONSORED_FRICTION_TOOL_NAME
+        );
+        assert!(plan.drive_steps.is_none());
+        if let Ok(mut slot) = run.active.lock()
+            && let Some(active) = slot.as_mut()
+            && let Some(timer) = active.expiry_timer.take()
+        {
+            timer.abort();
+        }
     }
 
     #[test]
