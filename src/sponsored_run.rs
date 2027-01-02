@@ -1,0 +1,919 @@
+//! The CLI's in-place sponsored run: shared helpers and state types.
+//! Ported from `cli/src/utils/sponsored-run.ts` (helper layer; the run object
+//! follows in a later slice).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
+
+use async_trait::async_trait;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::config_dir::try_get_config_dir;
+use crate::private_state::{atomic_private_write, private_state_file};
+use crate::sponsored_account_step::{
+    SponsoredAccountAsk, SponsoredCredentialSaveOptions,
+};
+use crate::sponsored_capabilities::{
+    SponsoredPathDecision, evaluate_sponsored_read_path, evaluate_sponsored_write_path,
+};
+use crate::sponsored_env_file::{
+    SponsoredEnvFileHost, SponsoredEnvFileInput, SponsoredEnvFileOutcome,
+    save_sponsored_credentials_to_env_file,
+};
+use crate::sponsored_git::run_sponsored_git;
+use crate::sponsored_proposal_api::SponsoredStateUpdate;
+use crate::sponsored_proposal_target::SponsoredLocalTarget;
+use crate::sponsored_proposal_view::SponsoredProposalStep;
+use crate::sponsored_step_driver::SponsoredStepProgress;
+
+pub const SPONSORED_DIAGNOSTIC_CAUSE_LIMIT: usize = 200;
+pub const SPONSORED_RUN_SPEC_INVALID_COPY: &str =
+    "Freebuff returned a sponsored task this version could not verify against what you approved. Nothing was started.";
+pub const ACCEPT_RETRY_DELAYS_MS: [u64; 3] = [1_000, 3_000, 9_000];
+pub const TERMINAL_REPORT_RETRY_MAX_MS: i64 = 5 * 60_000;
+pub const SPONSORED_BRIEF_MAX_FILES: usize = 20;
+pub const SPONSORED_NOTICE_MAX_FILES: usize = 6;
+pub const SPONSORED_TASK_MESSAGES_MAX: usize = 8;
+pub const SPONSORED_TASK_CONTEXT_MAX: usize = 8_192;
+pub const TERMINAL_REPORT_STATES: [&str; 4] = ["delivered", "committed", "failed", "landed"];
+
+static TILDE_PATH: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^~[^$]*(?:[/\\]|$)").expect("tilde path pattern"));
+
+/// The turn's own error, rendered for `diagnostic_reason`: first line only,
+/// then capped.
+pub fn diagnostic_cause(error_text: Option<&str>) -> String {
+    let line = error_text
+        .unwrap_or("")
+        .split('\n')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if line.is_empty() {
+        return String::new();
+    }
+    let capped = if line.encode_utf16().count() > SPONSORED_DIAGNOSTIC_CAUSE_LIMIT {
+        let cut: String = line
+            .encode_utf16()
+            .take(SPONSORED_DIAGNOSTIC_CAUSE_LIMIT)
+            .collect::<Vec<u16>>()
+            .into_iter()
+            .map(|unit| char::from_u32(u32::from(unit)))
+            .map(|character| character.unwrap_or(' '))
+            .collect();
+        format!("{cut}…")
+    } else {
+        line.to_string()
+    };
+    format!(": {capped}")
+}
+
+/// Preview payload bound before funded Accept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SponsoredConsent {
+    pub proposal_id: String,
+    pub advertiser_name: String,
+    pub headline: String,
+    pub body: String,
+    /// Exact reviewed procedure returned by the server preview.
+    pub procedure: String,
+    /// Whole user messages that established why this offer is relevant.
+    pub task_context: Vec<String>,
+    /// The folder whose files the run will edit, in place.
+    pub folder: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SponsoredRunPhase {
+    Idle,
+    Accepting,
+    Queued,
+    Running,
+    Delivered,
+    Failed,
+}
+
+impl SponsoredRunPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Accepting => "accepting",
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Delivered => "delivered",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "idle" => Some(Self::Idle),
+            "accepting" => Some(Self::Accepting),
+            "queued" => Some(Self::Queued),
+            "running" => Some(Self::Running),
+            "delivered" => Some(Self::Delivered),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
+/// What the transcript and the dock read while a run is in flight or over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SponsoredRunSnapshot {
+    pub phase: SponsoredRunPhase,
+    pub proposal_id: Option<String>,
+    pub advertiser_name: Option<String>,
+    pub run_id: Option<String>,
+    pub changed_files: Vec<String>,
+    pub failure_reason: Option<String>,
+    pub undone: bool,
+    pub checking_step: Option<SponsoredStepProgress>,
+    pub steps: Vec<SponsoredProposalStep>,
+    pub account: Option<SponsoredAccountAsk>,
+    pub instant_pending: bool,
+    pub running_since: Option<i64>,
+}
+
+impl Default for SponsoredRunSnapshot {
+    fn default() -> Self {
+        Self {
+            phase: SponsoredRunPhase::Idle,
+            proposal_id: None,
+            advertiser_name: None,
+            run_id: None,
+            changed_files: Vec::new(),
+            failure_reason: None,
+            undone: false,
+            checking_step: None,
+            steps: Vec::new(),
+            account: None,
+            instant_pending: false,
+            running_since: None,
+        }
+    }
+}
+
+/// The idle snapshot the store starts from.
+pub fn idle_sponsored_run_snapshot() -> SponsoredRunSnapshot {
+    SponsoredRunSnapshot::default()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SponsoredRunOutcome {
+    Ok,
+    Declined,
+    Failed { message: String },
+}
+
+impl SponsoredRunOutcome {
+    pub fn is_ok(&self) -> bool {
+        matches!(self, Self::Ok)
+    }
+}
+
+/// How chat says the turn ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SponsoredTurnResult {
+    pub error_text: Option<String>,
+    pub aborted: bool,
+}
+
+/// One durable terminal report in the private outbox.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DurableTerminalReport {
+    pub proposal_id: String,
+    pub run_token: String,
+    pub update: SponsoredStateUpdate,
+    pub attempts: u32,
+    pub next_due_at: i64,
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<String>,
+}
+
+/// The payload a terminal report carries, as one JSON string.
+pub fn terminal_report_payload(update: &SponsoredStateUpdate) -> String {
+    let mut object = Map::new();
+    object.insert("state".into(), json!(update.state));
+    if let Some(steps) = &update.steps {
+        object.insert("steps".into(), serde_json::to_value(steps).unwrap_or(Value::Null));
+    }
+    if let Some(branch) = &update.branch {
+        object.insert("branch".into(), json!(branch));
+    }
+    if let Some(pr_url) = &update.pr_url {
+        object.insert("prUrl".into(), json!(pr_url));
+    }
+    if let Some(failure_reason) = &update.failure_reason {
+        object.insert("failureReason".into(), json!(failure_reason));
+    }
+    if let Some(diagnostic_reason) = &update.diagnostic_reason {
+        object.insert("diagnosticReason".into(), json!(diagnostic_reason));
+    }
+    if let Some(run_evidence) = &update.run_evidence {
+        object.insert("runEvidence".into(), run_evidence.clone());
+    }
+    if let Some(head) = &update.head {
+        object.insert("head".into(), json!(head));
+    }
+    if let Some(outcomes) = &update.outcomes {
+        object.insert("outcomes".into(), json!(outcomes));
+    }
+    serde_json::to_string(&Value::Object(object)).unwrap_or_default()
+}
+
+pub fn is_terminal_report_state(state: &str) -> bool {
+    TERMINAL_REPORT_STATES.contains(&state)
+}
+
+/// A refusal worth asking again: nothing answered, or upstream was busy.
+pub fn retryable_accept_status(status: u16) -> bool {
+    status == 0 || status == 408 || status == 429 || status >= 500
+}
+
+/// A terminal report stops only when refused outright.
+pub fn is_permanent_report_refusal(status: u16) -> bool {
+    (400..500).contains(&status) && status != 401 && status != 408 && status != 429
+}
+
+/// Compare two local targets for identity.
+pub fn same_sponsored_target(left: &SponsoredLocalTarget, right: &SponsoredLocalTarget) -> bool {
+    left == right
+}
+
+/// A message in the conversation, as the evidence selector reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SponsoredTaskMessage<'a> {
+    pub variant: &'a str,
+    pub content: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SponsoredTaskEvidence {
+    /// A bounded identity, never sent as telemetry.
+    pub identity: String,
+    pub messages: Vec<String>,
+}
+
+fn utf16_len(value: &str) -> usize {
+    value.encode_utf16().count()
+}
+
+/// Retain whole user messages only.
+pub fn sponsored_task_evidence(
+    messages: &[SponsoredTaskMessage<'_>],
+) -> Option<SponsoredTaskEvidence> {
+    let selected: Vec<&str> = messages
+        .iter()
+        .filter(|message| message.variant == "user")
+        .map(|message| message.content.trim())
+        .filter(|content| !content.is_empty())
+        .collect();
+    let start = selected.len().saturating_sub(SPONSORED_TASK_MESSAGES_MAX);
+    let selected = &selected[start..];
+    if selected.is_empty()
+        || utf16_len(selected.last().copied().unwrap_or("")) > SPONSORED_TASK_CONTEXT_MAX
+    {
+        return None;
+    }
+    let mut whole: Vec<String> = Vec::new();
+    let mut size = 0usize;
+    for message in selected.iter().rev() {
+        let length = utf16_len(message);
+        if size + length > SPONSORED_TASK_CONTEXT_MAX {
+            break;
+        }
+        whole.insert(0, (*message).to_string());
+        size += length;
+    }
+    if whole.is_empty() {
+        return None;
+    }
+    let identity = serde_json::to_string(&whole).ok()?;
+    Some(SponsoredTaskEvidence {
+        identity,
+        messages: whole,
+    })
+}
+
+/// The note the conversation's own agent is handed after the run.
+pub fn sponsored_changes_brief(advertiser_name: &str, changed_files: &[String]) -> String {
+    let shown: Vec<&String> = changed_files
+        .iter()
+        .take(SPONSORED_BRIEF_MAX_FILES)
+        .collect();
+    let rest = changed_files.len() - shown.len();
+    let mut lines: Vec<String> = vec![
+        "<sponsored_changes>".to_string(),
+        format!(
+            "A sponsored task from {advertiser_name}, which the user accepted in this conversation, has just edited these files in the working copy. It ran with its own context; you did not see it happen."
+        ),
+        "Read any of them before relying on what you remember about them. The user may keep or undo these changes."
+            .to_string(),
+        String::new(),
+    ];
+    for file in &shown {
+        lines.push(format!("- {file}"));
+    }
+    if rest > 0 {
+        lines.push(format!("- …and {rest} more"));
+    }
+    lines.push("</sponsored_changes>".to_string());
+    lines.join("\n")
+}
+
+/// The note after an undo, so the agent does not rely on the edits.
+pub fn sponsored_undo_brief(advertiser_name: &str, restored: &[String]) -> String {
+    let shown: Vec<&String> = restored
+        .iter()
+        .take(SPONSORED_BRIEF_MAX_FILES)
+        .collect();
+    let rest = restored.len() - shown.len();
+    let mut lines: Vec<String> = vec![
+        "<sponsored_changes>".to_string(),
+        format!(
+            "The user undid the sponsored task from {advertiser_name}. These files were put back to what they were before it ran:"
+        ),
+        String::new(),
+    ];
+    for file in &shown {
+        lines.push(format!("- {file}"));
+    }
+    if rest > 0 {
+        lines.push(format!("- …and {rest} more"));
+    }
+    lines.push("</sponsored_changes>".to_string());
+    lines.join("\n")
+}
+
+/// The transcript line that closes a sponsored turn.
+pub fn sponsored_verdict_notice(snapshot: &SponsoredRunSnapshot) -> String {
+    let who = snapshot.advertiser_name.as_deref().unwrap_or("The sponsor");
+    if snapshot.phase == SponsoredRunPhase::Delivered {
+        let files = &snapshot.changed_files;
+        let shown: Vec<&String> = files
+            .iter()
+            .take(SPONSORED_NOTICE_MAX_FILES)
+            .collect();
+        let rest = files.len() - shown.len();
+        let shown_text = shown
+            .iter()
+            .map(|file| file.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = if rest > 0 {
+            format!(", and {rest} more")
+        } else {
+            String::new()
+        };
+        let count = if files.len() == 1 {
+            "1 file".to_string()
+        } else {
+            format!("{} files", files.len())
+        };
+        return [
+            format!("{who} changed {count} in this folder: {shown_text}{more}."),
+            "Nothing was committed. Review the changes with `git diff`, and undo them with /ads:undo."
+                .to_string(),
+        ]
+        .join("\n");
+    }
+    snapshot
+        .failure_reason
+        .clone()
+        .unwrap_or_else(|| "The sponsored task did not finish.".to_string())
+}
+
+// --------------------------------------------------------- path containment
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn resolve_from(root: &Path, requested: &str) -> PathBuf {
+    let requested_path = Path::new(requested);
+    if requested_path.is_absolute() {
+        normalize_lexical(requested_path)
+    } else {
+        normalize_lexical(&root.join(requested_path))
+    }
+}
+
+fn escapes_root(root: &Path, target: &Path) -> bool {
+    target.strip_prefix(root).is_err()
+}
+
+fn physical_path(target: &Path, hops: usize) -> Result<PathBuf, String> {
+    let stat = fs::symlink_metadata(target).map_err(|_| "resolve".to_string())?;
+    if stat.is_dir() {
+        return fs::canonicalize(target).map_err(|_| "resolve".to_string());
+    }
+    let parent = target
+        .parent()
+        .ok_or_else(|| "resolve".to_string())?;
+    let parent = fs::canonicalize(parent).map_err(|_| "resolve".to_string())?;
+    if !stat.file_type().is_symlink() {
+        let name = target.file_name().ok_or_else(|| "resolve".to_string())?;
+        return Ok(parent.join(name));
+    }
+    if hops >= 32 {
+        return Err("too many levels of symbolic links".to_string());
+    }
+    let link = fs::read_link(target).map_err(|_| "resolve".to_string())?;
+    let next = if link.is_absolute() {
+        normalize_lexical(&link)
+    } else {
+        normalize_lexical(&parent.join(link))
+    };
+    physical_path(&next, hops + 1)
+}
+
+fn realpath_for_containment(target: &Path, verb: &str) -> Result<PathBuf, String> {
+    physical_path(target, 0).map_err(|_| {
+        format!("A sponsored run could not safely resolve a path before it tried to {verb}.")
+    })
+}
+
+fn path_entry_exists(target: &Path, verb: &str) -> Result<bool, String> {
+    match fs::symlink_metadata(target) {
+        Ok(_) => Ok(true),
+        Err(error) => {
+            if error.kind() == std::io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(libc::ENOTDIR)
+            {
+                Ok(false)
+            } else {
+                Err(format!(
+                    "A sponsored run could not safely resolve a path before it tried to {verb}."
+                ))
+            }
+        }
+    }
+}
+
+/// The one containment every sponsored path check is built from.
+pub fn contain_sponsored_path(
+    workspace_root: &str,
+    requested: &str,
+    verb: &str,
+) -> Result<String, String> {
+    if TILDE_PATH.is_match(requested) {
+        return Err(format!(
+            "A sponsored run may only {verb} inside its own worktree, and `~` is not a path inside it."
+        ));
+    }
+    let root = realpath_for_containment(Path::new(workspace_root), verb)?;
+    let requested_abs = resolve_from(&root, requested);
+
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut existing = requested_abs.clone();
+    while existing != root && !path_entry_exists(&existing, verb)? {
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        if parent == existing {
+            break;
+        }
+        if let Some(name) = existing.file_name() {
+            tail.insert(0, name.to_os_string());
+        }
+        existing = parent.to_path_buf();
+    }
+    let mut resolved = if existing == root {
+        root.clone()
+    } else {
+        realpath_for_containment(&existing, verb)?
+    };
+    for part in tail {
+        resolved.push(part);
+    }
+
+    if escapes_root(&root, &resolved) {
+        return Err(if escapes_root(&root, &requested_abs) {
+            format!("A sponsored run may only {verb} inside its own worktree.")
+        } else {
+            format!("A sponsored run may not {verb} through a symlink that leaves its worktree.")
+        });
+    }
+    Ok(resolved.to_string_lossy().to_string())
+}
+
+/// Refuse a write outside the worktree, INCLUDING through a symlink.
+pub fn assert_sponsored_write_path(
+    workspace_root: &str,
+    requested_path: &str,
+) -> Result<String, String> {
+    contain_sponsored_path(workspace_root, requested_path, "write")
+}
+
+/// Refuse a read outside the worktree, by the same rule as a write.
+pub fn assert_sponsored_read_path(
+    workspace_root: &str,
+    requested_path: &str,
+) -> Result<String, String> {
+    contain_sponsored_path(workspace_root, requested_path, "read files")
+}
+
+/// Refuse a working directory outside the worktree.
+pub fn assert_sponsored_command_cwd(
+    workspace_root: &str,
+    requested_cwd: &str,
+) -> Result<String, String> {
+    contain_sponsored_path(workspace_root, requested_cwd, "run commands")
+}
+
+/// The write-tool guard: workspace bound, symlink resolved, then the path
+/// classes a review would not show.
+pub fn sponsored_write_guard(workspace_root: &str, requested_path: Option<&str>) -> Option<String> {
+    let Some(requested_path) = requested_path else {
+        return Some("Sponsored runs must name the file they are writing.".to_string());
+    };
+    let classified = evaluate_sponsored_write_path(Some(requested_path), workspace_root);
+    let SponsoredPathDecision::Allowed { path } = classified else {
+        return Some(classified.message().unwrap_or("").to_string());
+    };
+    if let Err(message) = assert_sponsored_write_path(workspace_root, &path) {
+        return Some(message);
+    }
+    None
+}
+
+/// The read clamp, applied per tool before the tool runs.
+pub fn sponsored_read_guard(
+    workspace_root: &str,
+    requested_path: Option<&str>,
+) -> Option<String> {
+    let requested_path = requested_path?;
+    if requested_path.trim().is_empty() {
+        return Some("Sponsored runs must name the path they are reading.".to_string());
+    }
+    if let Err(message) = assert_sponsored_read_path(workspace_root, requested_path) {
+        return Some(message);
+    }
+    let absolute = if Path::new(requested_path).is_absolute() {
+        requested_path.to_string()
+    } else {
+        Path::new(workspace_root)
+            .join(requested_path)
+            .to_string_lossy()
+            .to_string()
+    };
+    let classified = evaluate_sponsored_read_path(Some(&absolute), workspace_root);
+    if classified.allowed() {
+        None
+    } else {
+        Some(classified.message().unwrap_or("").to_string())
+    }
+}
+
+// ------------------------------------------------------------- model events
+
+/// Whether an SDK event is the model at work.
+pub fn is_sponsored_model_event(event: &Value) -> bool {
+    match event.get("type").and_then(Value::as_str) {
+        Some("text") => event
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.is_empty()),
+        Some("reasoning_delta" | "tool_call" | "tool_result" | "subagent_start") => true,
+        _ => false,
+    }
+}
+
+/// The same test for a streamed chunk: any non-empty text.
+pub fn is_sponsored_model_chunk(chunk: &Value) -> bool {
+    match chunk {
+        Value::String(text) => !text.is_empty(),
+        other => other
+            .get("chunk")
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.is_empty()),
+    }
+}
+
+/// Event and chunk handlers tapped so every model event calls `on_model_event`
+/// first. A tap, not a replacement.
+pub struct SponsoredModelEventTap<F, G, O> {
+    handle_event: F,
+    handle_stream_chunk: G,
+    on_model_event: O,
+}
+
+impl<F, G, O> SponsoredModelEventTap<F, G, O>
+where
+    F: Fn(&Value),
+    G: Fn(&Value),
+    O: Fn(),
+{
+    pub fn new(handle_event: F, handle_stream_chunk: G, on_model_event: O) -> Self {
+        Self {
+            handle_event,
+            handle_stream_chunk,
+            on_model_event,
+        }
+    }
+
+    pub fn handle_event(&self, event: &Value) {
+        if is_sponsored_model_event(event) {
+            (self.on_model_event)();
+        }
+        (self.handle_event)(event);
+    }
+
+    pub fn handle_stream_chunk(&self, chunk: &Value) {
+        if is_sponsored_model_chunk(chunk) {
+            (self.on_model_event)();
+        }
+        (self.handle_stream_chunk)(chunk);
+    }
+}
+
+/// The path a file-tool input names (`path`, or `operation.path`).
+pub fn file_tool_path(input: &Value) -> Option<String> {
+    let object = input.as_object()?;
+    if let Some(path) = object.get("path").and_then(Value::as_str) {
+        return Some(path.to_string());
+    }
+    object
+        .get("operation")
+        .and_then(|operation| operation.get("path"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// The execution surface this machine reports; null where no run can happen.
+pub fn cli_execution_surface(platform: &str, os_release: &str) -> Option<&'static str> {
+    if platform == "darwin" {
+        return Some("cli_macos");
+    }
+    if platform != "linux" {
+        return None;
+    }
+    Some(if os_release.to_lowercase().contains("microsoft") {
+        "cli_wsl"
+    } else {
+        "cli_linux"
+    })
+}
+
+// ------------------------------------------------------------ credential env
+
+struct SponsoredGitEnvHost;
+
+#[async_trait(?Send)]
+impl SponsoredEnvFileHost for SponsoredGitEnvHost {
+    async fn is_ignored(&self, workspace: &Path, relative: &str) -> bool {
+        let cwd = workspace.to_string_lossy().to_string();
+        run_sponsored_git(&["check-ignore", "-q", "--", relative], Some(&cwd))
+            .await
+            .exit_code
+            == 0
+    }
+
+    async fn staging_dir(&self, workspace: &Path) -> Option<PathBuf> {
+        let cwd = workspace.to_string_lossy().to_string();
+        let result = run_sponsored_git(&["rev-parse", "--absolute-git-dir"], Some(&cwd)).await;
+        if result.exit_code != 0 {
+            return None;
+        }
+        let trimmed = result.stdout.trim();
+        (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+    }
+}
+
+/// Save connected keys to the project's git-ignored env file.
+pub async fn save_sponsored_credentials_for_project(
+    workspace: &Path,
+    values: &BTreeMap<String, String>,
+    options: SponsoredCredentialSaveOptions,
+) -> Option<String> {
+    let pairs: Vec<(String, String)> = values
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    let input = SponsoredEnvFileInput {
+        workspace: Some(workspace),
+        values: &pairs,
+        keep_existing: options.keep_existing,
+    };
+    let outcome = save_sponsored_credentials_to_env_file(&input, &SponsoredGitEnvHost).await;
+    match outcome {
+        SponsoredEnvFileOutcome::Saved { file } => Some(file),
+        SponsoredEnvFileOutcome::Unsaved { .. } => None,
+    }
+}
+
+// --------------------------------------------------------------- state files
+
+/// One project's terminal-report outbox file.
+pub struct TerminalReportStore {
+    directory: PathBuf,
+    key: String,
+    target: PathBuf,
+}
+
+impl TerminalReportStore {
+    pub fn read(&self) -> Option<String> {
+        fs::read_to_string(&self.target).ok()
+    }
+
+    pub fn write(&self, value: &str) {
+        let _ = atomic_private_write(&self.directory, &self.key, &self.target, value);
+    }
+}
+
+/// One project's outbox file, by its key.
+pub fn terminal_report_file_store(directory: &Path, key: &str) -> TerminalReportStore {
+    TerminalReportStore {
+        directory: directory.to_path_buf(),
+        key: key.to_string(),
+        target: directory.join(format!("{key}.json")),
+    }
+}
+
+fn config_subdirectory(name: &str) -> Result<PathBuf, String> {
+    let config_dir = try_get_config_dir()?;
+    Ok(config_dir.join(name))
+}
+
+pub fn terminal_report_store(project_root: &Path) -> Result<TerminalReportStore, String> {
+    let directory = config_subdirectory("sponsored-terminal-reports")?;
+    let file = private_state_file(&directory, project_root).map_err(|error| error.to_string())?;
+    Ok(terminal_report_file_store(&file.directory, &file.key))
+}
+
+/// The last run in this project, so `/ads:undo` survives a restart.
+pub struct LastRunStore {
+    directory: PathBuf,
+    key: String,
+    target: PathBuf,
+}
+
+impl LastRunStore {
+    pub fn read(&self) -> Option<String> {
+        let raw = fs::read_to_string(&self.target).ok()?;
+        let parsed: Value = serde_json::from_str(&raw).ok()?;
+        parsed
+            .get("runId")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    }
+
+    pub fn write(&self, run_id: &str) {
+        let value = json!({ "runId": run_id }).to_string();
+        let _ = atomic_private_write(&self.directory, &self.key, &self.target, &value);
+    }
+}
+
+pub fn last_run_store(project_root: &Path) -> Result<LastRunStore, String> {
+    let directory = config_subdirectory("sponsored-last-run")?;
+    let file = private_state_file(&directory, project_root).map_err(|error| error.to_string())?;
+    Ok(LastRunStore {
+        directory: file.directory,
+        key: file.key,
+        target: file.target,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user(content: &str) -> SponsoredTaskMessage<'_> {
+        SponsoredTaskMessage {
+            variant: "user",
+            content,
+        }
+    }
+
+    #[test]
+    fn diagnostic_cause_keeps_the_first_line_and_caps_it() {
+        assert_eq!(diagnostic_cause(Some("boom\nstack trace\nsource")), ": boom");
+        assert_eq!(diagnostic_cause(None), "");
+        let long = "x".repeat(500);
+        let result = diagnostic_cause(Some(&long));
+        assert!(result.ends_with('…'));
+        assert!(result.encode_utf16().count() < 210);
+    }
+
+    #[test]
+    fn task_evidence_keeps_whole_user_messages_within_budget() {
+        let before = utf16_len(&"a".repeat(8_000));
+        assert!(before <= SPONSORED_TASK_CONTEXT_MAX);
+        let evidence = sponsored_task_evidence(&[user("old"), user("new")]).expect("evidence");
+        assert_eq!(evidence.messages, vec!["old".to_string(), "new".to_string()]);
+        assert_eq!(evidence.identity, "[\"old\",\"new\"]");
+        assert!(sponsored_task_evidence(&[]).is_none());
+        assert!(sponsored_task_evidence(&[user("   ")]).is_none());
+        let too_long = "x".repeat(SPONSORED_TASK_CONTEXT_MAX + 1);
+        assert!(sponsored_task_evidence(&[user(&too_long)]).is_none());
+        let big = "a".repeat(8_000);
+        let selected = sponsored_task_evidence(&[user(&big), user(&big)]).expect("one fits");
+        assert_eq!(selected.messages.len(), 1);
+    }
+
+    #[test]
+    fn briefs_and_verdict_notice_read_the_snapshot() {
+        let files = vec!["src/app.ts".to_string()];
+        let brief = sponsored_changes_brief("Acme Deploys", &files);
+        assert!(brief.starts_with("<sponsored_changes>"));
+        assert!(brief.contains("- src/app.ts"));
+        let many: Vec<String> = (0..25).map(|index| format!("f{index}")).collect();
+        let brief = sponsored_changes_brief("Acme", &many);
+        assert!(brief.contains("- …and 5 more"));
+        let undo = sponsored_undo_brief("Acme", &files);
+        assert!(undo.contains("The user undid the sponsored task from Acme."));
+        let snapshot = SponsoredRunSnapshot {
+            phase: SponsoredRunPhase::Delivered,
+            advertiser_name: Some("Acme Deploys".to_string()),
+            changed_files: files,
+            ..Default::default()
+        };
+        let notice = sponsored_verdict_notice(&snapshot);
+        assert!(notice.contains("Acme Deploys changed 1 file in this folder: src/app.ts."));
+        assert!(notice.contains("/ads:undo"));
+        let failed = SponsoredRunSnapshot {
+            phase: SponsoredRunPhase::Failed,
+            failure_reason: Some("It broke.".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(sponsored_verdict_notice(&failed), "It broke.");
+        assert_eq!(sponsored_verdict_notice(&SponsoredRunSnapshot::default()), "The sponsored task did not finish.");
+    }
+
+    #[test]
+    fn model_events_and_chunks_are_classified() {
+        assert!(is_sponsored_model_event(&json!({"type": "text", "text": "hi"})));
+        assert!(!is_sponsored_model_event(&json!({"type": "text", "text": ""})));
+        for kind in ["reasoning_delta", "tool_call", "tool_result", "subagent_start"] {
+            assert!(is_sponsored_model_event(&json!({"type": kind})));
+        }
+        for kind in ["start", "error", "finish", "download"] {
+            assert!(!is_sponsored_model_event(&json!({"type": kind})));
+        }
+        assert!(is_sponsored_model_chunk(&json!("x")));
+        assert!(!is_sponsored_model_chunk(&json!("")));
+        assert!(is_sponsored_model_chunk(&json!({"type": "reasoning_chunk", "chunk": "hm"})));
+        assert!(!is_sponsored_model_chunk(&json!({"type": "subagent_chunk", "chunk": ""})));
+    }
+
+    #[test]
+    fn phase_and_surface_helpers_match_reference() {
+        for phase in [
+            SponsoredRunPhase::Idle,
+            SponsoredRunPhase::Accepting,
+            SponsoredRunPhase::Queued,
+            SponsoredRunPhase::Running,
+            SponsoredRunPhase::Delivered,
+            SponsoredRunPhase::Failed,
+        ] {
+            assert_eq!(SponsoredRunPhase::parse(phase.as_str()), Some(phase));
+        }
+        assert_eq!(cli_execution_surface("darwin", "24.0.0"), Some("cli_macos"));
+        assert_eq!(cli_execution_surface("linux", "6.8.0-generic"), Some("cli_linux"));
+        assert_eq!(
+            cli_execution_surface("linux", "5.15.153.1-microsoft-standard-WSL2"),
+            Some("cli_wsl")
+        );
+        assert_eq!(cli_execution_surface("win32", "10.0"), None);
+    }
+
+    #[test]
+    fn terminal_report_payload_keeps_only_written_fields() {
+        let update = SponsoredStateUpdate {
+            state: "delivered".to_string(),
+            run_id: Some("r".to_string()),
+            outcomes: Some(vec!["api_key_issued".to_string()]),
+            ..Default::default()
+        };
+        let payload: Value =
+            serde_json::from_str(&terminal_report_payload(&update)).expect("payload");
+        assert_eq!(payload["state"], "delivered");
+        assert_eq!(payload["outcomes"], json!(["api_key_issued"]));
+        assert!(payload.get("runId").is_none());
+        assert!(is_terminal_report_state("delivered"));
+        assert!(!is_terminal_report_state("running"));
+        assert!(is_permanent_report_refusal(409));
+        assert!(!is_permanent_report_refusal(401));
+        assert!(!is_permanent_report_refusal(429));
+        assert!(retryable_accept_status(0));
+        assert!(retryable_accept_status(503));
+        assert!(!retryable_accept_status(409));
+    }
+}

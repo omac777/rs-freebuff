@@ -156,6 +156,13 @@ impl SponsoredPathDecision {
             Self::Denied { .. } => None,
         }
     }
+
+    pub fn message(&self) -> Option<&str> {
+        match self {
+            Self::Allowed { .. } => None,
+            Self::Denied { message, .. } => Some(message),
+        }
+    }
 }
 
 fn normalise_path(input: &str) -> String {

@@ -4,7 +4,7 @@
 use std::sync::LazyLock;
 
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ad_creative_safety::sanitize_ad_url;
@@ -95,7 +95,7 @@ impl SponsoredProposalStepState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SponsoredProposalStep {
     pub text: String,
     pub state: SponsoredProposalStepState,

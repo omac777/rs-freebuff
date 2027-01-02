@@ -174,6 +174,7 @@ pub mod sponsored_proposal_accept;
 pub mod sponsored_proposal_api;
 pub mod sponsored_proposal_control;
 pub mod sponsored_receipts;
+pub mod sponsored_run;
 pub mod sponsored_run_exit;
 pub mod sponsored_run_inflight;
 pub mod sponsored_friction_tool;
