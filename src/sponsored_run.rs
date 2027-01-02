@@ -74,7 +74,7 @@ use crate::sponsored_proposal_view::SponsoredProposalStep;
 use crate::sponsored_skill::sponsored_skill_directive;
 use crate::sponsored_skill_checks::SponsoredSkillCommandResult;
 use crate::sponsored_step_check_context::{
-    LocalSponsoredStepCheckContext, SponsoredStepShell,
+    LocalSponsoredStepCheckContext, SPONSORED_STEP_FIX_MIN_GRANT_MS, SponsoredStepShell,
     capture_sponsored_step_baseline,
 };
 use crate::sponsored_run_inflight::{
@@ -82,8 +82,9 @@ use crate::sponsored_run_inflight::{
 };
 use crate::sponsored_run_inflight::sponsored_cli_partial_edits_failure_reason;
 use crate::sponsored_step_driver::{
-    SponsoredSkillSource, SponsoredStepDriveResult, SponsoredStepProgress,
-    select_sponsored_procedure_skill, sponsored_step_card_states, sponsored_step_diagnostic,
+    SponsoredSkillSource, SponsoredStepDriveResult, SponsoredStepLoopDeps, SponsoredStepProgress,
+    SponsoredStepResume, run_sponsored_step_loop, select_sponsored_procedure_skill,
+    sponsored_step_card_states, sponsored_step_diagnostic,
 };
 use crate::terminal_safe_text::sanitize_terminal_text;
 
@@ -2252,6 +2253,115 @@ impl SponsoredRun {
         self.deps
             .resolve_package(proposal_id, run_token, request, &auth_token, false)
             .await
+    }
+
+    /// Drive a skill's step checks around the turn's agent segments. The
+    /// caller supplies the check context and the resume callback; the loop,
+    /// stop rule, friction reports and step card updates run here.
+    pub async fn step_driver<State>(
+        self: &Arc<Self>,
+        first: State,
+        skill: &Value,
+        ctx: &dyn crate::sponsored_skill_checks::SponsoredSkillCheckContext,
+        resume: &mut dyn SponsoredStepResume<State>,
+        stop: Option<&dyn Fn() -> bool>,
+    ) -> State {
+        let active_info = self.active.lock().ok().and_then(|slot| {
+            slot.as_ref().map(|active| {
+                (
+                    active.proposal_id.clone(),
+                    active.run_id.clone(),
+                    active.run_token.clone(),
+                    active.settled,
+                )
+            })
+        });
+        let Some((proposal_id, run_id, run_token, settled)) = active_info else {
+            return first;
+        };
+        if settled || stop.is_some_and(|is_stopped| is_stopped()) {
+            return first;
+        }
+        let can_continue = || {
+            if stop.is_some_and(|is_stopped| is_stopped()) {
+                return false;
+            }
+            let Ok(slot) = self.active.lock() else {
+                return false;
+            };
+            match slot.as_ref() {
+                Some(active) if active.run_id == run_id && !active.settled => {
+                    let deadline = active.run_deadline_ms.unwrap_or(0);
+                    deadline - self.deps.now() > SPONSORED_STEP_FIX_MIN_GRANT_MS as i64
+                }
+                _ => false,
+            }
+        };
+        let on_friction = |input: &SponsoredFrictionInput| {
+            self.report_friction(&proposal_id, &run_token, input.clone());
+        };
+        let on_step = |step: &SponsoredStepProgress| {
+            let unsettled = self
+                .active
+                .lock()
+                .ok()
+                .and_then(|slot| slot.as_ref().map(|active| active.settled))
+                .is_some_and(|settled| !settled);
+            if unsettled {
+                self.patch_snapshot(|snapshot| snapshot.checking_step = Some(step.clone()));
+            }
+        };
+        let (state, result) = run_sponsored_step_loop(
+            first,
+            SponsoredStepLoopDeps {
+                skill,
+                ctx,
+                resume,
+                can_continue: &can_continue,
+                can_resume: None,
+                redact: None,
+                on_friction: Some(&on_friction),
+                always_report: false,
+                on_checks_complete: None,
+                on_step: Some(&on_step),
+            },
+        )
+        .await;
+        if let Ok(mut slot) = self.active.lock()
+            && let Some(active) = slot.as_mut()
+        {
+            active.step_result = Some(result.clone());
+        }
+        let unsettled = self
+            .active
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|active| active.settled))
+            .is_some_and(|settled| !settled);
+        if unsettled {
+            let cards: Vec<SponsoredProposalStep> = sponsored_step_card_states(&result)
+                .into_iter()
+                .map(|card| SponsoredProposalStep {
+                    text: card.text,
+                    state: match card.state {
+                        crate::sponsored_step_driver::SponsoredStepCardStateKind::Done => {
+                            crate::sponsored_offer_plan::SponsoredProposalStepState::Done
+                        }
+                        crate::sponsored_step_driver::SponsoredStepCardStateKind::NeedsYou => {
+                            crate::sponsored_offer_plan::SponsoredProposalStepState::NeedsYou
+                        }
+                        crate::sponsored_step_driver::SponsoredStepCardStateKind::Pending => {
+                            crate::sponsored_offer_plan::SponsoredProposalStepState::Pending
+                        }
+                    },
+                })
+                .collect();
+            self.patch_snapshot(|snapshot| {
+                snapshot.checking_step = None;
+                snapshot.steps = cards;
+            });
+        }
+        state
     }
 
     /// The agent's `report_friction`, posted in the background.
