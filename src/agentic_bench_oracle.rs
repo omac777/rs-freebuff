@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::agentic_bench_env::{BENCH_HEALED_TOOLCHAINS, BenchEnvironment};
@@ -371,7 +372,8 @@ pub const BENCH_GRACEFUL_CAUSES: [&str; 6] = [
     "environment_limited",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum BenchCellResult {
     Pass,
     Fail,

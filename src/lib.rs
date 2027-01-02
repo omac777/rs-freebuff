@@ -173,6 +173,8 @@ pub mod agentic_ad_lab_trace;
 pub mod agentic_bench_env;
 pub mod agentic_bench_families;
 pub mod agentic_bench_oracle;
+pub mod agentic_bench_plan;
+pub mod agentic_bench_receipt;
 pub mod agentic_bench_snapshot;
 pub mod local_agentic_test;
 pub mod sponsored_account_step;
