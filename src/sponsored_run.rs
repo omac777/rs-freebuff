@@ -38,6 +38,7 @@ use crate::sponsored_proposal_api::{
 use crate::sponsored_proposal_view::sponsored_advertiser_cta_href;
 use crate::sponsored_receipts::{
     SponsoredEditRecorder, SponsoredReceiptLedgerInit, SponsoredReceiptStore,
+    changed_receipts, read_sponsored_ledger, undo_sponsored_receipts,
 };
 use crate::sponsored_run_spec::SponsoredRunSpec;
 use crate::sponsored_run_spec_client::{
@@ -200,6 +201,14 @@ impl SponsoredRunOutcome {
     pub fn is_ok(&self) -> bool {
         matches!(self, Self::Ok)
     }
+}
+
+/// What `/ads:undo` says and tells the conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SponsoredUndoOutcome {
+    pub ok: bool,
+    pub message: String,
+    pub brief: Option<String>,
 }
 
 /// How chat says the turn ended.
@@ -843,6 +852,7 @@ pub trait SponsoredRunDeps: Send + Sync {
     async fn sleep(&self, ms: u64);
     fn receipts(&self) -> Box<dyn SponsoredReceiptStore>;
     fn last_run_write(&self, run_id: &str);
+    fn last_run_read(&self) -> Option<String>;
     fn account_email(&self) -> Option<String>;
 }
 
@@ -1381,6 +1391,114 @@ impl SponsoredRun {
             *accepting = false;
         }
         outcome
+    }
+
+    /// Put the run's files back.
+    ///
+    /// Reads the ledger from disk rather than from memory, so an undo works
+    /// after the CLI was closed and reopened in this folder. Skip-not-clobber:
+    /// a file the user has changed since the run is named and left alone.
+    pub fn undo(&self) -> SponsoredUndoOutcome {
+        let active_unsettled = self
+            .active
+            .lock()
+            .ok()
+            .and_then(|active| active.as_ref().map(|run| !run.settled))
+            .unwrap_or(false);
+        if active_unsettled {
+            return SponsoredUndoOutcome {
+                ok: false,
+                message: "The sponsored task is still working. Interrupt it before undoing its changes."
+                    .to_string(),
+                brief: None,
+            };
+        }
+        let run_id = self
+            .active
+            .lock()
+            .ok()
+            .and_then(|active| active.as_ref().map(|run| run.run_id.clone()))
+            .or_else(|| self.deps.last_run_read());
+        let store = self.deps.receipts();
+        let ledger = run_id.and_then(|run_id| read_sponsored_ledger(store.as_ref(), &run_id));
+        let Some(ledger) = ledger else {
+            return SponsoredUndoOutcome {
+                ok: false,
+                message: "No sponsored task has changed anything in this folder.".to_string(),
+                brief: None,
+            };
+        };
+        if changed_receipts(&ledger).is_empty() && ledger.undone_at.is_none() {
+            return SponsoredUndoOutcome {
+                ok: false,
+                message: format!(
+                    "The sponsored task from {} did not change any files.",
+                    ledger.advertiser_name
+                ),
+                brief: None,
+            };
+        }
+        let result = match undo_sponsored_receipts(&ledger, store.as_ref()) {
+            Ok(result) => result,
+            Err(error) => {
+                return SponsoredUndoOutcome {
+                    ok: false,
+                    message: error,
+                    brief: None,
+                };
+            }
+        };
+        if result.already_undone {
+            return SponsoredUndoOutcome {
+                ok: false,
+                message: format!(
+                    "The changes from {} were already undone.",
+                    ledger.advertiser_name
+                ),
+                brief: None,
+            };
+        }
+        let same_run = self.state().run_id.as_deref() == Some(ledger.run_id.as_str());
+        if same_run && result.skipped.is_empty() {
+            self.patch_snapshot(|snapshot| snapshot.undone = true);
+        }
+        let mut first = format!(
+            "Undid {}'s changes: {} restored",
+            ledger.advertiser_name,
+            result.restored.len()
+        );
+        if result.skipped.is_empty() {
+            first.push('.');
+        } else {
+            first.push_str(&format!(
+                ", {} skipped because they changed since: {}.",
+                result.skipped.len(),
+                result.skipped.join(", ")
+            ));
+        }
+        let mut lines = vec![first];
+        if !result.skipped.is_empty() {
+            lines.push(
+                "Run /ads:undo again to restore those once they are back to what the sponsored task left."
+                    .to_string(),
+            );
+        }
+        if result.shell_commands > 0 {
+            lines.push(
+                "Files created by the commands it ran are not tracked; check `git status` for anything left behind."
+                    .to_string(),
+            );
+        }
+        lines.push("Undoing does not refund the sponsor; nothing is charged to you.".to_string());
+        SponsoredUndoOutcome {
+            ok: true,
+            message: lines.join("\n"),
+            brief: if result.restored.is_empty() {
+                None
+            } else {
+                Some(sponsored_undo_brief(&ledger.advertiser_name, &result.restored))
+            },
+        }
     }
 }
 
