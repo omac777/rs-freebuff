@@ -12,6 +12,8 @@ use crate::sponsored_procedure_inputs::{
 };
 use crate::sponsored_run_credentials::declared_run_credentials;
 
+pub const SPONSORED_SIGNUP_TOOL_NAME: &str = "request_sponsored_signup";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SponsoredSignupStep {
