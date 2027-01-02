@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use async_trait::async_trait;
@@ -23,7 +24,10 @@ use crate::sponsored_proposal_api::{
 };
 use crate::sponsored_proposal_target::sponsored_proposal_local_target;
 use crate::sponsored_receipts::SponsoredReceiptFileStore;
-use crate::sponsored_run_inflight::{now_ms, sponsored_inflight_store};
+use crate::sponsored_run_inflight::{
+    SponsoredInflightKeyStore, now_ms, sponsored_inflight_base_directory,
+    sponsored_inflight_keys, sponsored_inflight_store,
+};
 use crate::private_state::{atomic_private_write, private_state_file};
 use crate::sponsored_account_step::{
     SponsoredAccountAsk, SponsoredCredentialSaveOptions, drawable_email,
@@ -938,9 +942,12 @@ pub struct DefaultSponsoredRunDeps {
     last_run: LastRunStore,
 }
 
-/// Build the real dependencies for a project root.
-pub fn default_sponsored_run_deps(
+/// Build the real dependencies for a project root, optionally swapping the
+/// terminal-report outbox and in-flight port for another folder's files.
+fn build_default_sponsored_run_deps(
     project_root: &str,
+    terminal_reports: Option<TerminalReportStore>,
+    inflight: Option<SponsoredInflightKeyStore>,
 ) -> Result<DefaultSponsoredRunDeps, String> {
     let platform = if cfg!(target_os = "macos") {
         "darwin"
@@ -959,9 +966,15 @@ pub fn default_sponsored_run_deps(
         false,
     );
     let project_path = Path::new(project_root);
-    let terminal_reports = terminal_report_store(project_path)?;
+    let terminal_reports = match terminal_reports {
+        Some(store) => store,
+        None => terminal_report_store(project_path)?,
+    };
     let receipts = SponsoredReceiptFileStore::default_store()?;
-    let inflight = sponsored_inflight_store(project_path, None);
+    let inflight = match inflight {
+        Some(store) => store,
+        None => sponsored_inflight_store(project_path, None),
+    };
     let last_run = last_run_store(project_path)?;
     Ok(DefaultSponsoredRunDeps {
         project_root: project_root.to_string(),
@@ -973,6 +986,13 @@ pub fn default_sponsored_run_deps(
         inflight,
         last_run,
     })
+}
+
+/// Build the real dependencies for a project root.
+pub fn default_sponsored_run_deps(
+    project_root: &str,
+) -> Result<DefaultSponsoredRunDeps, String> {
+    build_default_sponsored_run_deps(project_root, None, None)
 }
 
 impl DefaultSponsoredRunDeps {
@@ -1223,6 +1243,76 @@ pub fn sponsored_foreign_outbox_keys(
         }
     }
     keys
+}
+
+/// Replay every OTHER project's outbox and sweep its in-flight records.
+///
+/// Each key gets a run built by `make_run`; the run flushes that folder's
+/// outbox once a Tokio runtime is active. Returns the runs it built.
+pub fn replay_foreign_outboxes<F>(
+    directory: &Path,
+    own_key: &str,
+    inflight_keys: &[String],
+    mut make_run: F,
+) -> Vec<Arc<SponsoredRun>>
+where
+    F: FnMut(&str, TerminalReportStore) -> Option<Arc<SponsoredRun>>,
+{
+    let keys = sponsored_foreign_outbox_keys(directory, own_key, inflight_keys);
+    let mut runs = Vec::new();
+    for key in keys {
+        let store = terminal_report_file_store(directory, &key);
+        let Some(run) = make_run(&key, store) else {
+            continue;
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let flushing = Arc::clone(&run);
+            handle.spawn(async move {
+                flushing.flush_pending_reports().await;
+            });
+        }
+        runs.push(run);
+    }
+    runs
+}
+
+/// Once per process: the other folders' files do not change under it.
+static FOREIGN_OUTBOXES_REPLAYED: AtomicBool = AtomicBool::new(false);
+
+/// Replay this project's outbox, and once per process every other project's.
+pub fn replay_sponsored_terminal_reports(project_root: &str) -> Result<(), String> {
+    let before = current_sponsored_run();
+    let run = sponsored_run_for(project_root)?;
+    let same_run = before
+        .as_ref()
+        .is_some_and(|before| Arc::ptr_eq(before, &run));
+    if same_run {
+        let flushing = Arc::clone(&run);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                flushing.flush_pending_reports().await;
+            });
+        }
+    }
+    if FOREIGN_OUTBOXES_REPLAYED.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+    let directory = try_get_config_dir()?.join("sponsored-terminal-reports");
+    let file = private_state_file(&directory, Path::new(project_root))
+        .map_err(|error| error.to_string())?;
+    let inflight_base = sponsored_inflight_base_directory();
+    let inflight_keys = sponsored_inflight_keys(Some(&inflight_base));
+    let root = project_root.to_string();
+    replay_foreign_outboxes(&directory, &file.key, &inflight_keys, |key, store| {
+        let inflight = SponsoredInflightKeyStore::new(&inflight_base, key);
+        let deps =
+            build_default_sponsored_run_deps(&root, Some(store), Some(inflight)).ok()?;
+        Some(Arc::new(SponsoredRun::new(
+            root.clone(),
+            Arc::new(deps),
+        )))
+    });
+    Ok(())
 }
 
 /// The dependency bundle a sponsored run is built with, in place of a
@@ -2869,5 +2959,34 @@ mod tests {
         assert!(retryable_accept_status(0));
         assert!(retryable_accept_status(503));
         assert!(!retryable_accept_status(409));
+    }
+
+    #[test]
+    fn foreign_outbox_replay_skips_own_and_bad_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "rs-freebuff-outbox-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let own = "a".repeat(64);
+        let foreign = "b".repeat(64);
+        let inflight_key = "c".repeat(64);
+        fs::write(dir.join(format!("{own}.json")), "[]").unwrap();
+        fs::write(dir.join(format!("{foreign}.json")), "[]").unwrap();
+        fs::write(dir.join("not-a-key.json"), "[]").unwrap();
+        let mut seen = Vec::new();
+        let runs = replay_foreign_outboxes(
+            &dir,
+            &own,
+            &[inflight_key.clone(), "bad".to_string()],
+            |key, _store| {
+                seen.push(key.to_string());
+                None
+            },
+        );
+        assert!(runs.is_empty());
+        assert_eq!(seen, vec![foreign, inflight_key]);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
