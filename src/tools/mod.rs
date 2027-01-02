@@ -125,7 +125,6 @@ impl std::fmt::Debug for SpawnRuntime {
     }
 }
 
-#[derive(Debug)]
 pub struct ToolExecutor {
     pub project_root: PathBuf,
     pub windowed_file_reads: bool,
@@ -137,7 +136,34 @@ pub struct ToolExecutor {
     find_files_runtime: Option<Mutex<crate::find_files::FindFilesRuntime>>,
     client_tool_runtime: Option<Mutex<crate::client_tools::ClientToolRuntime>>,
     mcp_runtime: Option<crate::mcp_client::McpRuntime>,
+    override_tools: Option<crate::sponsored_override_tools::SponsoredOverrideTools>,
     proposed: Mutex<propose::ProposedContentStore>,
+}
+
+impl std::fmt::Debug for ToolExecutor {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ToolExecutor")
+            .field("project_root", &self.project_root)
+            .field("windowed_file_reads", &self.windowed_file_reads)
+            .field("file_context", &self.file_context)
+            .field("run_id", &self.run_id)
+            .field("agent_registry", &self.agent_registry)
+            .field("root_only_spawning", &self.root_only_spawning)
+            .field("spawn_runtime", &self.spawn_runtime)
+            .field("find_files_runtime", &self.find_files_runtime)
+            .field("client_tool_runtime", &self.client_tool_runtime)
+            .field("mcp_runtime", &self.mcp_runtime)
+            .field(
+                "override_tools",
+                &self
+                    .override_tools
+                    .as_ref()
+                    .map(|tools| tools.keys().collect::<Vec<_>>()),
+            )
+            .field("proposed", &self.proposed)
+            .finish()
+    }
 }
 
 impl ToolExecutor {
@@ -153,6 +179,7 @@ impl ToolExecutor {
             find_files_runtime: None,
             client_tool_runtime: None,
             mcp_runtime: None,
+            override_tools: None,
             proposed: Mutex::new(propose::ProposedContentStore::default()),
         }
     }
@@ -205,6 +232,33 @@ impl ToolExecutor {
     pub fn with_mcp_runtime(mut self, mcp_runtime: crate::mcp_client::McpRuntime) -> Self {
         self.mcp_runtime = Some(mcp_runtime);
         self
+    }
+
+    /// Replace local tool handlers with an `overrideTools` map, as a sponsored
+    /// turn does. `str_replace` and `apply_patch` fall back to `write_file`.
+    pub fn with_override_tools(
+        mut self,
+        override_tools: crate::sponsored_override_tools::SponsoredOverrideTools,
+    ) -> Self {
+        self.override_tools = Some(override_tools);
+        self
+    }
+
+    async fn execute_override_tool(
+        &self,
+        name: &str,
+        input: &Value,
+    ) -> Option<Vec<ToolOutputPart>> {
+        let tools = self.override_tools.as_ref()?;
+        let handler = tools.get(name).or_else(|| {
+            matches!(name, "str_replace" | "apply_patch")
+                .then(|| tools.get("write_file"))
+                .flatten()
+        })?;
+        Some(match handler.call(input.clone()).await {
+            Ok(value) => crate::sponsored_override_tools::override_output_parts(value),
+            Err(error) => vec![ToolOutputPart::Json(json!({"errorMessage": error}))],
+        })
     }
 
     pub fn with_root_only_spawning(mut self, root_only_spawning: bool) -> Self {
@@ -291,6 +345,9 @@ impl ToolExecutor {
         tool_names: &[String],
     ) -> Vec<ToolOutputPart> {
         let input = repair_input(name, raw_input);
+        if let Some(parts) = self.execute_override_tool(name, &input).await {
+            return parts;
+        }
         if name == "run_terminal_command" {
             return match terminal::run_terminal_command(&self.project_root, &input).await {
                 Ok(parts) => parts,
@@ -362,6 +419,9 @@ impl ToolExecutor {
         web: &web::WebToolContext,
     ) -> Vec<ToolOutputPart> {
         let input = repair_input(name, raw_input);
+        if let Some(parts) = self.execute_override_tool(name, &input).await {
+            return parts;
+        }
         if name == "run_terminal_command" {
             return match terminal::run_terminal_command(&self.project_root, &input).await {
                 Ok(parts) => parts,
