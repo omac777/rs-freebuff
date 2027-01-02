@@ -17,6 +17,11 @@ use crate::private_state::{atomic_private_write, private_state_file};
 use crate::sponsored_account_step::{
     SponsoredAccountAsk, SponsoredCredentialSaveOptions, drawable_email,
 };
+use crate::sponsored_in_place::{
+    SponsoredInPlaceVerdict, SponsoredTurnEnding, sponsored_in_place_verdict,
+    sponsored_partial_edits_diagnostic,
+};
+use crate::sponsored_offer_plan::SponsoredProposalStepState;
 use crate::sponsored_capabilities::{
     SponsoredPathDecision, evaluate_sponsored_read_path, evaluate_sponsored_write_path,
 };
@@ -38,8 +43,10 @@ use crate::sponsored_proposal_api::{
 use crate::sponsored_proposal_view::sponsored_advertiser_cta_href;
 use crate::sponsored_receipts::{
     SponsoredEditRecorder, SponsoredReceiptLedgerInit, SponsoredReceiptStore,
-    changed_receipts, read_sponsored_ledger, undo_sponsored_receipts,
+    changed_receipts, read_sponsored_ledger, sponsored_outcomes_from_receipts,
+    undo_sponsored_receipts,
 };
+use crate::sponsored_run_evidence::sponsored_run_evidence;
 use crate::sponsored_run_spec::SponsoredRunSpec;
 use crate::sponsored_run_inflight::{
     SponsoredInflightPort, SweepSponsoredInflightInput, sweep_sponsored_inflight_runs,
@@ -56,8 +63,13 @@ use crate::sponsored_step_check_context::{
     LocalSponsoredStepCheckContext, SponsoredStepShell,
     capture_sponsored_step_baseline,
 };
+use crate::sponsored_run_inflight::{
+    SPONSORED_INFLIGHT_VERSION, SponsoredInflightRecord,
+};
+use crate::sponsored_run_inflight::sponsored_cli_partial_edits_failure_reason;
 use crate::sponsored_step_driver::{
-    SponsoredSkillSource, SponsoredStepProgress, select_sponsored_procedure_skill,
+    SponsoredSkillSource, SponsoredStepDriveResult, SponsoredStepProgress,
+    select_sponsored_procedure_skill, sponsored_step_card_states, sponsored_step_diagnostic,
 };
 use crate::terminal_safe_text::sanitize_terminal_text;
 
@@ -77,6 +89,59 @@ static TILDE_PATH: LazyLock<Regex> =
 
 /// The turn's own error, rendered for `diagnostic_reason`: first line only,
 /// then capped.
+fn step_evidence_result(
+    result: &SponsoredStepDriveResult,
+) -> crate::sponsored_run_evidence::SponsoredStepDriveResult {
+    fn check(
+        check: &crate::sponsored_skill_checks::SponsoredSkillCheckResult,
+    ) -> crate::sponsored_run_evidence::SponsoredStepCheckResult {
+        crate::sponsored_run_evidence::SponsoredStepCheckResult {
+            id: check.id.clone(),
+            kind: check.kind.clone().unwrap_or_default(),
+            status: match check.status {
+                crate::sponsored_skill_checks::SponsoredSkillCheckStatus::Pass => "pass",
+                crate::sponsored_skill_checks::SponsoredSkillCheckStatus::Fail => "fail",
+                crate::sponsored_skill_checks::SponsoredSkillCheckStatus::Skipped => "skipped",
+            }
+            .to_string(),
+        }
+    }
+    crate::sponsored_run_evidence::SponsoredStepDriveResult {
+        skill: result.skill.clone(),
+        steps: result
+            .steps
+            .iter()
+            .map(|step| crate::sponsored_run_evidence::SponsoredStepResult {
+                number: step.number as i64,
+                id: step.id.clone(),
+                title: step.title.clone(),
+                kind: step.kind.clone(),
+                status: step.status.as_str().to_string(),
+                fixes: step.fixes as i64,
+                checks: step.checks.iter().map(check).collect(),
+            })
+            .collect(),
+        delivered: result.delivered,
+        fixes: result.fixes as i64,
+        stopped_because: result.stopped_because.clone(),
+        preflight: result
+            .preflight
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(check)
+            .collect(),
+    }
+}
+
+fn skill_source_label(source: SponsoredSkillSource) -> &'static str {
+    match source {
+        SponsoredSkillSource::Bundled => "bundled",
+        SponsoredSkillSource::Server => "server",
+        SponsoredSkillSource::None => "none",
+    }
+}
+
 pub fn diagnostic_cause(error_text: Option<&str>) -> String {
     let line = error_text
         .unwrap_or("")
@@ -205,6 +270,13 @@ impl SponsoredRunOutcome {
     pub fn is_ok(&self) -> bool {
         matches!(self, Self::Ok)
     }
+}
+
+/// What an interrupt did and what the user is told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SponsoredInterruptOutcome {
+    pub interrupted: bool,
+    pub notice: Option<String>,
 }
 
 /// What `/ads:undo` says and tells the conversation.
@@ -898,9 +970,11 @@ struct SponsoredActiveState {
     skill_source: SponsoredSkillSource,
     run_spec: Option<SponsoredRunSpec>,
     run_deadline_ms: Option<i64>,
-    step_result: Option<crate::sponsored_step_driver::SponsoredStepDriveResult>,
+    step_result: Option<SponsoredStepDriveResult>,
     credentials: crate::sponsored_account_step::SponsoredHeldCredentials,
     pre_approved_instant_setup_email: Option<String>,
+    grant_expired: bool,
+    running: bool,
 }
 
 type SponsoredRunListener = Arc<dyn Fn(&SponsoredRunSnapshot) + Send + Sync>;
@@ -940,6 +1014,7 @@ pub struct SponsoredRun {
     prepared: Mutex<Option<SponsoredPrepared>>,
     report_flush_lock: tokio::sync::Mutex<()>,
     report_retry_timer: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    running_report_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl SponsoredRun {
@@ -954,6 +1029,7 @@ impl SponsoredRun {
             prepared: Mutex::new(None),
             report_flush_lock: tokio::sync::Mutex::new(()),
             report_retry_timer: Mutex::new(None),
+            running_report_task: Mutex::new(None),
         }
     }
 
@@ -1141,14 +1217,6 @@ impl SponsoredRun {
         }
     }
 
-    fn mark_active_settled(&self) {
-        if let Ok(mut active) = self.active.lock()
-            && let Some(active) = active.as_mut()
-        {
-            active.settled = true;
-        }
-    }
-
     fn failed_snapshot(&self, message: &str) {
         let mut snapshot = idle_sponsored_run_snapshot();
         snapshot.phase = SponsoredRunPhase::Failed;
@@ -1161,7 +1229,7 @@ impl SponsoredRun {
     /// The turn is NOT started here: chat starts it through `startTurn` once no
     /// other turn is running, so the user's own work is never interleaved.
     pub async fn accept(
-        &self,
+        self: &Arc<Self>,
         proposal: &SponsoredProposal,
         run_id: &str,
         task: Option<&SponsoredTaskEvidence>,
@@ -1377,6 +1445,8 @@ impl SponsoredRun {
                 step_result: None,
                 credentials: crate::sponsored_account_step::SponsoredHeldCredentials::default(),
                 pre_approved_instant_setup_email,
+                grant_expired: false,
+                running: false,
             };
             if let Ok(mut slot) = self.active.lock() {
                 *slot = Some(active);
@@ -1393,8 +1463,12 @@ impl SponsoredRun {
                 queued.phase = SponsoredRunPhase::Queued;
                 queued.advertiser_name = Some(advertiser_name.clone());
                 self.set_snapshot(queued);
-                self.mark_active_settled();
-                self.failed_snapshot(&format!("run-spec-invalid: {reason}"));
+                let _ = self
+                    .settle(SponsoredTurnResult {
+                        error_text: Some(format!("run-spec-invalid: {reason}")),
+                        aborted: false,
+                    })
+                    .await;
                 return SponsoredRunOutcome::Failed {
                     message: SPONSORED_RUN_SPEC_INVALID_COPY.to_string(),
                 };
@@ -1517,6 +1591,293 @@ impl SponsoredRun {
             } else {
                 Some(sponsored_undo_brief(&ledger.advertiser_name, &result.restored))
             },
+        }
+    }
+
+    /// The turn is spending the sponsor's compute: record that this process owns
+    /// the run, and report `running`. Once per run, never throws.
+    fn compute_started(self: &Arc<Self>) {
+        let Some((proposal_id, run_id, run_token)) = self.active.lock().ok().and_then(|mut slot| {
+            let active = slot.as_mut()?;
+            if active.running {
+                return None;
+            }
+            active.running = true;
+            Some((
+                active.proposal_id.clone(),
+                active.run_id.clone(),
+                active.run_token.clone(),
+            ))
+        }) else {
+            return;
+        };
+        if let Some(inflight) = self.deps.inflight() {
+            inflight.put(&SponsoredInflightRecord {
+                version: SPONSORED_INFLIGHT_VERSION,
+                proposal_id: proposal_id.clone(),
+                run_id: run_id.clone(),
+                run_token: run_token.clone(),
+                pid: inflight.pid(),
+                started_at_ms: self.deps.now(),
+            });
+        }
+        let Some(auth_token) = self.deps.get_token() else {
+            return;
+        };
+        let run = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            let update = SponsoredStateUpdate {
+                state: "running".to_string(),
+                ..Default::default()
+            };
+            run.report_with(&proposal_id, &run_token, &auth_token, &update, &run_id)
+                .await;
+        });
+        if let Ok(mut slot) = self.running_report_task.lock() {
+            *slot = Some(handle);
+        }
+    }
+
+    /// The verdict, read off the run's own edit receipts.
+    pub async fn settle_turn(
+        self: &Arc<Self>,
+        result: SponsoredTurnResult,
+    ) -> Option<String> {
+        self.settle(result).await
+    }
+
+    async fn settle(self: &Arc<Self>, result: SponsoredTurnResult) -> Option<String> {
+        struct SettledData {
+            advertiser_name: String,
+            procedure: String,
+            changed: Vec<crate::sponsored_receipts::SponsoredEditReceipt>,
+            files: Vec<String>,
+            expired: bool,
+            steps: Option<SponsoredStepDriveResult>,
+            skill_source: SponsoredSkillSource,
+        }
+        let data = {
+            let Ok(mut slot) = self.active.lock() else {
+                return None;
+            };
+            let active = slot.as_mut()?;
+            if active.settled {
+                return None;
+            }
+            active.settled = true;
+            active.credentials.forget();
+            let changed = active.recorder.changed();
+            let files = changed.iter().map(|receipt| receipt.path.clone()).collect();
+            SettledData {
+                advertiser_name: active.advertiser_name.clone(),
+                procedure: active.procedure.clone(),
+                changed,
+                files,
+                expired: active.grant_expired,
+                steps: active.step_result.clone(),
+                skill_source: active.skill_source,
+            }
+        };
+        let account_shown = self.state().account.is_some();
+        if account_shown {
+            self.patch_snapshot(|snapshot| snapshot.account = None);
+        }
+        let error_text = result.error_text.as_deref().filter(|text| !text.is_empty());
+        let ending = if data.expired {
+            SponsoredTurnEnding::GrantExpired
+        } else if result.aborted {
+            SponsoredTurnEnding::Interrupted
+        } else if error_text.is_some() {
+            SponsoredTurnEnding::Error
+        } else {
+            SponsoredTurnEnding::Completed
+        };
+        let ending_label = if data.expired {
+            "grant-expired"
+        } else if result.aborted {
+            "interrupted"
+        } else if error_text.is_some() {
+            "error"
+        } else {
+            "completed"
+        };
+        let how = format!("turn {}{}", ending_label, diagnostic_cause(error_text));
+        let mut verdict = sponsored_in_place_verdict(ending, data.files.len() as i64, None, false);
+        if data
+            .steps
+            .as_ref()
+            .is_some_and(|steps| !steps.delivered)
+            && verdict == SponsoredInPlaceVerdict::Delivered
+        {
+            verdict = SponsoredInPlaceVerdict::PartialEdits;
+        }
+        let step_diagnostic = data
+            .steps
+            .as_ref()
+            .map(|steps| {
+                format!(
+                    "; {}; skill source {}",
+                    sponsored_step_diagnostic(steps),
+                    skill_source_label(data.skill_source)
+                )
+            })
+            .unwrap_or_default();
+        let evidence_value = serde_json::to_value(sponsored_run_evidence(
+            ending,
+            data.steps
+                .as_ref()
+                .map(step_evidence_result)
+                .as_ref(),
+            error_text,
+        ))
+        .unwrap_or(Value::Null);
+        let step_cards = data.steps.as_ref().map(|steps| {
+            sponsored_step_card_states(steps)
+                .into_iter()
+                .map(|card| SponsoredProposalStep {
+                    text: card.text,
+                    state: match card.state {
+                        crate::sponsored_step_driver::SponsoredStepCardStateKind::Done => {
+                            SponsoredProposalStepState::Done
+                        }
+                        crate::sponsored_step_driver::SponsoredStepCardStateKind::NeedsYou => {
+                            SponsoredProposalStepState::NeedsYou
+                        }
+                        crate::sponsored_step_driver::SponsoredStepCardStateKind::Pending => {
+                            SponsoredProposalStepState::Pending
+                        }
+                    },
+                })
+                .collect::<Vec<SponsoredProposalStep>>()
+        });
+        if !data.files.is_empty() {
+            self.compute_started();
+        }
+        let auth_token = self.deps.get_token().unwrap_or_default();
+        if verdict == SponsoredInPlaceVerdict::Delivered {
+            let outcomes = sponsored_outcomes_from_receipts(&data.procedure, &data.changed);
+            self.patch_snapshot(|snapshot| {
+                snapshot.phase = SponsoredRunPhase::Delivered;
+                snapshot.changed_files = data.files.clone();
+                snapshot.checking_step = None;
+                snapshot.instant_pending = false;
+            });
+            let update = SponsoredStateUpdate {
+                state: "delivered".to_string(),
+                outcomes: outcomes.outcomes,
+                outcome_files: outcomes.outcome_files,
+                run_evidence: Some(evidence_value),
+                steps: step_cards,
+                ..Default::default()
+            };
+            self.report(&auth_token, update).await;
+            return Some(sponsored_changes_brief(
+                &data.advertiser_name,
+                &data.files,
+            ));
+        }
+        if verdict == SponsoredInPlaceVerdict::PartialEdits {
+            let failure_how = if matches!(
+                ending,
+                SponsoredTurnEnding::Error | SponsoredTurnEnding::Completed
+            ) {
+                "failed"
+            } else {
+                "interrupted"
+            };
+            let failure_reason = sponsored_cli_partial_edits_failure_reason(failure_how);
+            self.patch_snapshot(|snapshot| {
+                snapshot.phase = SponsoredRunPhase::Failed;
+                snapshot.changed_files = data.files.clone();
+                snapshot.failure_reason = Some(failure_reason.clone());
+                snapshot.checking_step = None;
+                snapshot.instant_pending = false;
+            });
+            let diagnostic_reason = format!(
+                "{}{}",
+                sponsored_partial_edits_diagnostic(&how, data.files.len() as i64),
+                step_diagnostic
+            );
+            let update = SponsoredStateUpdate {
+                state: "failed".to_string(),
+                failure_reason: Some(failure_reason),
+                diagnostic_reason: Some(diagnostic_reason),
+                run_evidence: Some(evidence_value),
+                steps: step_cards,
+                ..Default::default()
+            };
+            self.report(&auth_token, update).await;
+            return Some(sponsored_changes_brief(
+                &data.advertiser_name,
+                &data.files,
+            ));
+        }
+        let failure_reason = if result.aborted {
+            "The sponsored task was interrupted before it changed anything. Nothing was changed in your project."
+        } else if error_text.is_some() {
+            "The sponsored task failed before it changed anything. Nothing was changed in your project."
+        } else {
+            "The sponsored task finished without changing anything in your project."
+        };
+        self.patch_snapshot(|snapshot| {
+            snapshot.phase = SponsoredRunPhase::Failed;
+            snapshot.failure_reason = Some(failure_reason.to_string());
+            snapshot.checking_step = None;
+            snapshot.instant_pending = false;
+        });
+        let update = SponsoredStateUpdate {
+            state: "failed".to_string(),
+            failure_reason: Some(failure_reason.to_string()),
+            diagnostic_reason: Some(format!(
+                "{how}; the turn recorded no file edits of its own{step_diagnostic}"
+            )),
+            run_evidence: Some(evidence_value),
+            steps: step_cards,
+            ..Default::default()
+        };
+        self.report(&auth_token, update).await;
+        None
+    }
+
+    /// Ctrl-C, a quit, or a signal, while a run is queued or running.
+    pub async fn interrupt(self: &Arc<Self>, reason: &str) -> SponsoredInterruptOutcome {
+        let advertiser_name = self.active.lock().ok().and_then(|slot| {
+            let active = slot.as_ref()?;
+            if active.settled {
+                return None;
+            }
+            Some((active.advertiser_name.clone(), reason.to_string()))
+        });
+        let Some((advertiser_name, _reason)) = advertiser_name else {
+            return SponsoredInterruptOutcome {
+                interrupted: false,
+                notice: None,
+            };
+        };
+        let _ = self
+            .settle(SponsoredTurnResult {
+                error_text: None,
+                aborted: true,
+            })
+            .await;
+        let files = self.state().changed_files;
+        let notice = if files.is_empty() {
+            format!(
+                "The sponsored task from {advertiser_name} was interrupted before it changed anything."
+            )
+        } else {
+            let count = if files.len() == 1 {
+                "1 file".to_string()
+            } else {
+                format!("{} files", files.len())
+            };
+            format!(
+                "The sponsored task from {advertiser_name} was interrupted.\nIt had already changed {count} in this folder. Undo them with /ads:undo."
+            )
+        };
+        SponsoredInterruptOutcome {
+            interrupted: true,
+            notice: Some(notice),
         }
     }
 
@@ -1666,6 +2027,14 @@ impl SponsoredRun {
         force: bool,
         sweep: bool,
     ) -> Option<SponsoredWriteResult> {
+        let running = self
+            .running_report_task
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(handle) = running {
+            let _ = handle.await;
+        }
         let _guard = self.report_flush_lock.lock().await;
         if sweep {
             self.sweep_inflight_runs();
