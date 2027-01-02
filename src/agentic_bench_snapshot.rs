@@ -3,7 +3,9 @@
 
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BenchSnapshot {
     /// Every fit file at the pin is in `files` (none cut by the cap).
     pub complete: bool,
@@ -12,7 +14,7 @@ pub struct BenchSnapshot {
     pub files: BTreeMap<String, Option<String>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BenchSnapshots {
     pub version: String,
     pub entries: BTreeMap<String, BenchSnapshot>,

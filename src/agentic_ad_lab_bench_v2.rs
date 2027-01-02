@@ -1447,7 +1447,7 @@ mod tests {
         for (bucket, count) in expected {
             assert_eq!(counts.get(bucket).copied(), Some(count), "{bucket}");
         }
-        assert_eq!(lab_bench_v2_core().len(), 19);
+        assert_eq!(lab_bench_v2_core().len(), 20);
         let fixture = lab_bench_v2_entry("fixture/windows-node").unwrap();
         assert_eq!(fixture.key(), "fixture/windows-node");
         let repo = lab_bench_v2_entry("leerob/next-saas-starter").unwrap();

@@ -178,6 +178,7 @@ pub mod agentic_bench_oracle;
 pub mod agentic_bench_plan;
 pub mod agentic_bench_receipt;
 pub mod agentic_bench_snapshot;
+pub mod agentic_bench_v2_snapshot_data;
 pub mod local_agentic_test;
 pub mod sponsored_account_step;
 pub mod sponsored_agent;
