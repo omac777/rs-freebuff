@@ -1423,6 +1423,9 @@ pub struct SponsoredToolContext {
         dyn Fn() -> Option<BTreeMap<String, String>> + Send + Sync,
     >,
     pub install_tool: bool,
+    /// The terminal broker that bounds sponsored commands.
+    pub terminal_broker:
+        Result<Arc<dyn crate::terminal_broker::TerminalCommandBroker>, String>,
 }
 
 /// The step checks' owned input, injected by the caller.
@@ -2587,17 +2590,39 @@ impl SponsoredRun {
                 as Arc<dyn Fn() -> Option<BTreeMap<String, String>> + Send + Sync>
         };
         let install_tool_enabled = self.deps.resolve_package_available();
+        let runtime_dir = sponsored_runtime_dir(Path::new(&self.project_root), &run_id)
+            .to_string_lossy()
+            .to_string();
+        let system_env: BTreeMap<String, String> = std::env::vars().collect();
+        let home = system_env.get("HOME").cloned().unwrap_or_default();
+        let additional_read_roots =
+            crate::sponsored_toolchain::sponsored_toolchain_read_roots(&system_env, &home, None)
+                .roots;
+        let terminal_broker = crate::sponsored_terminal_broker::create_sponsored_terminal_broker(
+            crate::sponsored_terminal_broker::SponsoredTerminalBrokerOptions {
+                workspace_root: &self.project_root,
+                runtime_dir: &runtime_dir,
+                additional_read_roots,
+                managed_toolchains: Vec::new(),
+                credential_env: credentials.env(),
+                platform: None,
+                arch: None,
+                server_grant: None,
+                read_only_git_dir: true,
+                linked_worktree: None,
+                scrub_env: None,
+            },
+        );
         let context = SponsoredToolContext {
             workspace_root: self.project_root.clone(),
-            runtime_dir: sponsored_runtime_dir(Path::new(&self.project_root), &run_id)
-                .to_string_lossy()
-                .to_string(),
+            runtime_dir,
             signal: abort.clone(),
             recorder: Arc::clone(&recorder),
             declared_packages,
             skill_unresolved,
             credential_env,
             install_tool: install_tool_enabled,
+            terminal_broker,
         };
         let run_tools = redact_sponsored_override_tools(
             self.deps.override_tools(&context),

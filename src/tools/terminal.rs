@@ -2,6 +2,7 @@
 //! `sdk/src/tools/run-terminal-command.ts` and
 //! `common/src/util/shell-mismatch-hint.ts`.
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -16,6 +17,9 @@ use tokio::process::{Child, Command};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::terminal_broker::{
+    TerminalCommandBroker, TerminalCommandProcess, TerminalCommandSpawnRequest,
+};
 use crate::tools::paths::{normalize_path, resolve_file_path};
 
 use super::{ToolError, ToolOutputPart};
@@ -324,12 +328,29 @@ pub async fn run_terminal_command(
 
     let stdout = stdout_task.await.unwrap_or_default();
     let stderr = stderr_task.await.unwrap_or_default();
+    Ok(command_output(
+        &parsed.command,
+        &stdout,
+        &stderr,
+        exit_code,
+        timed_out,
+        timeout_seconds,
+    ))
+}
+
+fn command_output(
+    command: &str,
+    stdout: &BoundedOutputBuffer,
+    stderr: &BoundedOutputBuffer,
+    exit_code: Option<i32>,
+    timed_out: bool,
+    timeout_seconds: i64,
+) -> Vec<ToolOutputPart> {
     let stdout_text = stdout.format();
     let stderr_text = stderr.format();
-
     if timed_out {
         let mut value = json!({
-            "command": parsed.command,
+            "command": command,
             "stdout": stdout_text,
             "message": format!(
                 "Command timed out after {timeout_seconds} seconds. {COMMAND_TIMEOUT_HINT}"
@@ -338,12 +359,11 @@ pub async fn run_terminal_command(
         if stderr.retained_length() > 0 {
             value["stderr"] = json!(stderr_text);
         }
-        return Ok(vec![ToolOutputPart::Json(value)]);
+        return vec![ToolOutputPart::Json(value)];
     }
-
-    let hint = shell_mismatch_hint(&parsed.command, &stdout_text, &stderr_text, exit_code);
+    let hint = shell_mismatch_hint(command, &stdout_text, &stderr_text, exit_code);
     let mut value = json!({
-        "command": parsed.command,
+        "command": command,
         "stdout": stdout_text,
     });
     if !stderr_text.is_empty() {
@@ -355,7 +375,175 @@ pub async fn run_terminal_command(
     if let Some(hint) = hint {
         value["hint"] = json!(hint);
     }
-    Ok(vec![ToolOutputPart::Json(value)])
+    vec![ToolOutputPart::Json(value)]
+}
+
+fn broker_request(
+    broker: &dyn TerminalCommandBroker,
+    command: &str,
+    cwd: &Path,
+) -> TerminalCommandSpawnRequest {
+    let env: BTreeMap<String, String> = std::env::vars().collect();
+    if broker.owns_shell() {
+        TerminalCommandSpawnRequest {
+            executable: String::new(),
+            args: Vec::new(),
+            cwd: cwd.to_string_lossy().to_string(),
+            env,
+            command: Some(command.to_string()),
+            extra_fds: Vec::new(),
+        }
+    } else {
+        TerminalCommandSpawnRequest {
+            executable: "bash".to_string(),
+            args: vec!["-c".to_string(), command.to_string()],
+            cwd: cwd.to_string_lossy().to_string(),
+            env,
+            command: None,
+            extra_fds: Vec::new(),
+        }
+    }
+}
+
+fn broker_start_error(error: String) -> ToolError {
+    ToolError::new(format!("Failed to start terminal command broker: {error}"))
+}
+
+async fn stop_broker_process(process: &mut Box<dyn TerminalCommandProcess>) {
+    process.kill("SIGTERM");
+    if tokio::time::timeout(KILL_ESCALATION, process.completion())
+        .await
+        .is_ok()
+    {
+        return;
+    }
+    process.kill("SIGKILL");
+    let _ = tokio::time::timeout(Duration::from_secs(2), process.completion()).await;
+}
+
+/// Run a command through a terminal broker when one is given: the broker
+/// bounds the process, owns the shell when it says so, and supplies its own
+/// environment. Without a broker this is `run_terminal_command`.
+pub async fn run_terminal_command_with_broker(
+    project_root: &Path,
+    input: &Value,
+    broker: Option<&dyn TerminalCommandBroker>,
+) -> Result<Vec<ToolOutputPart>, ToolError> {
+    let Some(broker) = broker else {
+        return run_terminal_command(project_root, input).await;
+    };
+    let parsed = parse_input(input)?;
+    let resolved_cwd: PathBuf = match &parsed.cwd {
+        Some(cwd) => resolve_file_path(project_root, cwd).full_path,
+        None => normalize_path(project_root),
+    };
+    let timeout_seconds = clamp_terminal_timeout_seconds(parsed.timeout_seconds);
+    let request = broker_request(broker, &parsed.command, &resolved_cwd);
+    if parsed.process_type == "BACKGROUND" {
+        return start_background_command_with_broker(broker, request, &parsed.command);
+    }
+    let mut process = broker.start(request).map_err(broker_start_error)?;
+    let stdout_pipe = process.take_stdout();
+    let stderr_pipe = process.take_stderr();
+    let stdout_task = tokio::spawn(read_bounded(stdout_pipe));
+    let stderr_task = tokio::spawn(read_bounded(stderr_pipe));
+    let mut timed_out = false;
+    let mut exit_code: Option<i32> = None;
+    if timeout_seconds >= 0 {
+        match tokio::time::timeout(
+            Duration::from_secs(timeout_seconds as u64),
+            process.completion(),
+        )
+        .await
+        {
+            Ok(code) => exit_code = code,
+            Err(_) => {
+                timed_out = true;
+                stop_broker_process(&mut process).await;
+            }
+        }
+    } else {
+        exit_code = process.completion().await;
+    }
+    let stdout = stdout_task.await.unwrap_or_default();
+    let stderr = stderr_task.await.unwrap_or_default();
+    Ok(command_output(
+        &parsed.command,
+        &stdout,
+        &stderr,
+        exit_code,
+        timed_out,
+        timeout_seconds,
+    ))
+}
+
+fn start_background_command_with_broker(
+    broker: &dyn TerminalCommandBroker,
+    request: TerminalCommandSpawnRequest,
+    command: &str,
+) -> Result<Vec<ToolOutputPart>, ToolError> {
+    let log_directory =
+        std::env::temp_dir().join(format!("codebuff-process-{}", Uuid::new_v4()));
+    fs::create_dir_all(&log_directory)
+        .map_err(|error| ToolError::new(format!("Failed to create log directory: {error}")))?;
+    let _ = fs::set_permissions(
+        &log_directory,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    );
+    let stdout_path = log_directory.join("stdout.log");
+    let stderr_path = log_directory.join("stderr.log");
+    let mut process = broker.start(request).map_err(broker_start_error)?;
+    let process_id = process.pid().unwrap_or(0);
+    for (pipe, path) in [
+        (process.take_stdout(), stdout_path.clone()),
+        (process.take_stderr(), stderr_path.clone()),
+    ] {
+        let Some(mut pipe) = pipe else {
+            continue;
+        };
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|error| ToolError::new(format!("Failed to open background log: {error}")))?;
+        tokio::spawn(async move {
+            let mut file = file;
+            let mut chunk = [0u8; 8192];
+            loop {
+                match pipe.read(&mut chunk).await {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        let _ = file.write_all(&chunk[..read]);
+                        let _ = file.flush();
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+    let exit_file = log_directory.join("exit.json");
+    tokio::spawn(async move {
+        let exit_code = process.completion().await;
+        let payload = json!({"exitCode": exit_code});
+        let _ = fs::write(&exit_file, payload.to_string());
+    });
+    let message = format!(
+        "Started background command. Check readiness and logs at {} and {}; starting is not proof of success. When its shell exits, {} is written with the exit code: to wait for it, poll for that file in a bounded loop instead of sleeping a fixed time. Use subsequent terminal calls to inspect or stop PID {process_id}.",
+        stdout_path.display(),
+        stderr_path.display(),
+        log_directory.join("exit.json").display()
+    );
+    Ok(vec![ToolOutputPart::Json(json!({
+        "command": command,
+        "processId": process_id,
+        "backgroundProcessStatus": "running",
+        "stdoutPath": stdout_path.to_string_lossy(),
+        "stderrPath": stderr_path.to_string_lossy(),
+        "message": message,
+    }))])
 }
 
 async fn read_bounded<R: AsyncRead + Unpin + Send + 'static>(

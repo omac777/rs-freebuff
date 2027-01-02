@@ -28,6 +28,7 @@ use crate::sponsored_receipts::SponsoredEditRecorder;
 use crate::sponsored_run::{
     SponsoredToolContext, sponsored_read_guard, sponsored_write_guard,
 };
+use crate::terminal_broker::TerminalCommandBroker;
 use crate::tools::files::FileReadWindow;
 use crate::tools::{ToolOutputPart, code_search, edit, files, terminal};
 
@@ -336,6 +337,7 @@ struct RunTerminalCommandHandler {
     declared_packages: Vec<Value>,
     skill_unresolved: bool,
     install_tool: bool,
+    terminal_broker: Result<Arc<dyn TerminalCommandBroker>, String>,
 }
 
 #[async_trait]
@@ -390,9 +392,18 @@ impl SponsoredOverrideHandler for RunTerminalCommandHandler {
             object.insert("command".to_string(), Value::String(command));
             object.remove("freebuff_install_tool");
         }
-        let parts = match terminal::run_terminal_command(Path::new(&self.workspace_root), &forwarded)
-            .await
-        {
+        let parts = match &self.terminal_broker {
+            Ok(broker) => {
+                terminal::run_terminal_command_with_broker(
+                    Path::new(&self.workspace_root),
+                    &forwarded,
+                    Some(&**broker),
+                )
+                .await
+            }
+            Err(message) => return Ok(refusal(message)),
+        };
+        let parts = match parts {
             Ok(parts) => parts,
             Err(error) => return Ok(refusal(&error.message)),
         };
@@ -449,6 +460,7 @@ pub fn sponsored_override_tools(context: &SponsoredToolContext) -> SponsoredOver
             declared_packages: context.declared_packages.clone(),
             skill_unresolved: context.skill_unresolved,
             install_tool: context.install_tool,
+            terminal_broker: context.terminal_broker.clone(),
         }),
     );
     tools
