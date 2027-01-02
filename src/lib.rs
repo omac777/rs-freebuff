@@ -166,6 +166,7 @@ pub mod sponsored_linux_runtime;
 pub mod sponsored_client_version;
 pub mod sponsored_command_refusals;
 pub mod sponsored_consent;
+pub mod sponsored_compute_contract;
 pub mod sponsored_conversion;
 pub mod sponsored_env_file;
 pub mod sponsored_environment_warning;
