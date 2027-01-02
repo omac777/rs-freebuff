@@ -5,16 +5,16 @@ language runtime. Linux and macOS/Unix only.
 
 ## Progress dashboard
 
-Updated: 2027-01-02 (slice 83)
+Updated: 2027-01-02 (slice 84)
 
 | Measure | Current |
 | --- | --- |
-| Rust source files | 368 |
-| Rust source lines | 129364 |
+| Rust source files | 371 |
+| Rust source lines | 130233 |
 | Reference non-test TypeScript files | 1,580 |
 | Reference non-test TypeScript lines | 318,510 |
 | Rough line coverage | about 40% |
-| Completed slices | 83 |
+| Completed slices | 84 |
 
 The percentage is an estimate. Rust files do not map one-to-one to reference
 files, and the line count includes embedded prompts and tests.
