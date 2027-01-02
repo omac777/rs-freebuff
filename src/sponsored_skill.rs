@@ -1714,7 +1714,7 @@ pub fn canonicalize_sponsored_skill(skill: &Value) -> String {
     serde_json::to_string(&canonical(skill)).unwrap_or_default()
 }
 
-fn sha256_hex(text: &str) -> String {
+pub(crate) fn sha256_hex(text: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(text.as_bytes());
     let digest = hasher.finalize();
