@@ -1312,6 +1312,7 @@ struct SponsoredActiveState {
     run_deadline_ms: Option<i64>,
     step_result: Option<SponsoredStepDriveResult>,
     credentials: crate::sponsored_account_step::SponsoredHeldCredentials,
+    account_step: Option<Arc<crate::sponsored_account_step::SponsoredAccountStep>>,
     pre_approved_instant_setup_email: Option<String>,
     grant_expired: bool,
     running: bool,
@@ -1784,6 +1785,7 @@ impl SponsoredRun {
                 run_deadline_ms: None,
                 step_result: None,
                 credentials: crate::sponsored_account_step::SponsoredHeldCredentials::default(),
+                account_step: None,
                 pre_approved_instant_setup_email,
                 grant_expired: false,
                 running: false,
@@ -1986,6 +1988,24 @@ impl SponsoredRun {
         self.settle(result).await
     }
 
+    /// The chat's answer to the account step's current question. Returns the
+    /// refusal to show when a submitted key is not acceptable, or None.
+    pub fn answer_account_step(
+        &self,
+        answer: crate::sponsored_account_step::SponsoredAccountAnswer,
+    ) -> Option<String> {
+        let step = self.active.lock().ok().and_then(|slot| {
+            slot.as_ref().and_then(|active| {
+                if active.settled {
+                    None
+                } else {
+                    active.account_step.clone()
+                }
+            })
+        })?;
+        step.answer(answer)
+    }
+
     async fn settle(self: &Arc<Self>, result: SponsoredTurnResult) -> Option<String> {
         struct SettledData {
             advertiser_name: String,
@@ -2005,6 +2025,9 @@ impl SponsoredRun {
                 return None;
             }
             active.settled = true;
+            if let Some(step) = active.account_step.take() {
+                step.dispose();
+            }
             active.credentials.forget();
             let changed = active.recorder.changed();
             let files = changed.iter().map(|receipt| receipt.path.clone()).collect();

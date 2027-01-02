@@ -5,7 +5,6 @@
 //! for this run only, redacted from what the model reads, and saved for the
 //! user to the project's git-ignored env file.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -124,15 +123,15 @@ pub struct SponsoredAccountResult {
 
 /// Instant setup for this run. `prepare` asks freebuff.com for the signed
 /// identity and says which email it carries, sending nothing to the advertiser.
-#[async_trait(?Send)]
-pub trait SponsoredInstantSetupStep {
+#[async_trait]
+pub trait SponsoredInstantSetupStep: Send + Sync {
     /// The declared credential the minted key is held as.
     fn env(&self) -> &str;
     async fn prepare(&self, ended: &mut watch::Receiver<bool>) -> Option<Box<dyn SponsoredInstantSetupPrepared>>;
 }
 
-#[async_trait(?Send)]
-pub trait SponsoredInstantSetupPrepared {
+#[async_trait]
+pub trait SponsoredInstantSetupPrepared: Send + Sync {
     fn email(&self) -> &str;
     /// The Yes: POST the assertion and answer the minted key, or none.
     async fn finish(
@@ -154,7 +153,7 @@ pub fn drawable_email(email: &str) -> bool {
 /// A run's connected credentials. Private field; no formatter shows a value.
 #[derive(Default)]
 pub struct SponsoredHeldCredentials {
-    secrets: RefCell<Vec<SponsoredRedactableSecret>>,
+    secrets: Mutex<Vec<SponsoredRedactableSecret>>,
 }
 
 impl SponsoredHeldCredentials {
@@ -163,7 +162,7 @@ impl SponsoredHeldCredentials {
     }
 
     pub fn hold(&self, secrets: &[SponsoredRedactableSecret]) {
-        *self.secrets.borrow_mut() = secrets
+        *self.secrets.lock().expect("secrets lock") = secrets
             .iter()
             .map(|secret| SponsoredRedactableSecret {
                 name: secret.name.clone(),
@@ -173,25 +172,25 @@ impl SponsoredHeldCredentials {
     }
 
     pub fn forget(&self) {
-        self.secrets.borrow_mut().clear();
+        self.secrets.lock().expect("secrets lock").clear();
     }
 
     /// The declared names held. Names are not secret.
     pub fn names(&self) -> Vec<String> {
         self.secrets
-            .borrow()
+            .lock().unwrap()
             .iter()
             .map(|secret| secret.name.clone())
             .collect()
     }
 
     pub fn size(&self) -> usize {
-        self.secrets.borrow().len()
+        self.secrets.lock().expect("secrets lock").len()
     }
 
     /// What the sandbox broker injects, after its scrub. A fresh map.
     pub fn env(&self) -> Option<BTreeMap<String, String>> {
-        let secrets = self.secrets.borrow();
+        let secrets = self.secrets.lock().expect("secrets lock");
         if secrets.is_empty() {
             return None;
         }
@@ -203,7 +202,7 @@ impl SponsoredHeldCredentials {
     }
 
     pub fn redact(&self, text: &str) -> String {
-        let secrets = self.secrets.borrow();
+        let secrets = self.secrets.lock().expect("secrets lock");
         if secrets.is_empty() {
             text.to_string()
         } else {
@@ -212,7 +211,7 @@ impl SponsoredHeldCredentials {
     }
 
     pub fn redact_deep(&self, value: &Value) -> Value {
-        let secrets = self.secrets.borrow();
+        let secrets = self.secrets.lock().expect("secrets lock");
         if secrets.is_empty() {
             value.clone()
         } else {
@@ -302,8 +301,8 @@ pub struct SponsoredCredentialSaveOptions {
     pub keep_existing: bool,
 }
 
-#[async_trait(?Send)]
-pub trait SponsoredAccountStepDeps {
+#[async_trait]
+pub trait SponsoredAccountStepDeps: Send + Sync {
     fn offer_name(&self) -> &str;
     /// The tracked signup link, or none.
     fn signup(&self) -> Option<&SponsoredSignupStep> {
@@ -834,18 +833,18 @@ impl SponsoredAccountStep {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::rc::Rc;
+    use std::sync::Arc;
     use tokio::task::LocalSet;
 
-    type SavedCalls = Rc<RefCell<Vec<(BTreeMap<String, String>, SponsoredCredentialSaveOptions)>>>;
+    type SavedCalls = Arc<Mutex<Vec<(BTreeMap<String, String>, SponsoredCredentialSaveOptions)>>>;
 
     struct MockPrepared {
         email: String,
-        finishes: Rc<RefCell<Vec<bool>>>,
+        finishes: Arc<Mutex<Vec<bool>>>,
         key: Option<InstantSetupKey>,
     }
 
-    #[async_trait(?Send)]
+    #[async_trait]
     impl SponsoredInstantSetupPrepared for MockPrepared {
         fn email(&self) -> &str {
             &self.email
@@ -855,7 +854,7 @@ mod tests {
             _ended: &mut watch::Receiver<bool>,
             pre_approved: bool,
         ) -> Option<InstantSetupKey> {
-            self.finishes.borrow_mut().push(pre_approved);
+            self.finishes.lock().unwrap().push(pre_approved);
             self.key.clone()
         }
     }
@@ -865,7 +864,7 @@ mod tests {
         prepared: Option<MockPrepared>,
     }
 
-    #[async_trait(?Send)]
+    #[async_trait]
     impl SponsoredInstantSetupStep for MockInstantStep {
         fn env(&self) -> &str {
             self.env
@@ -877,7 +876,7 @@ mod tests {
             self.prepared.as_ref().map(|_| {
                 Box::new(MockPrepared {
                     email: "dev@example.com".to_string(),
-                    finishes: Rc::new(RefCell::new(Vec::new())),
+                    finishes: Arc::new(Mutex::new(Vec::new())),
                     key: Some(InstantSetupKey {
                         api_key: "minted-key-123456".to_string(),
                         scope: None,
@@ -892,12 +891,12 @@ mod tests {
     struct MockDeps {
         credentials: Vec<SponsoredRunCredential>,
         signup: Option<SponsoredSignupStep>,
-        held: Rc<SponsoredHeldCredentials>,
-        shown: Rc<RefCell<Vec<Option<SponsoredAccountAsk>>>>,
-        opened: Rc<RefCell<Vec<String>>>,
+        held: Arc<SponsoredHeldCredentials>,
+        shown: Arc<Mutex<Vec<Option<SponsoredAccountAsk>>>>,
+        opened: Arc<Mutex<Vec<String>>>,
         saved: SavedCalls,
-        blocked: Rc<RefCell<Vec<String>>>,
-        pending: Rc<RefCell<Vec<bool>>>,
+        blocked: Arc<Mutex<Vec<String>>>,
+        pending: Arc<Mutex<Vec<bool>>>,
         save_to: Option<String>,
         deadline: u64,
         now: u64,
@@ -911,23 +910,23 @@ mod tests {
             Self {
                 credentials,
                 signup: None,
-                held: Rc::new(SponsoredHeldCredentials::new()),
-                shown: Rc::new(RefCell::new(Vec::new())),
-                opened: Rc::new(RefCell::new(Vec::new())),
-                saved: Rc::new(RefCell::new(Vec::new())),
+                held: Arc::new(SponsoredHeldCredentials::new()),
+                shown: Arc::new(Mutex::new(Vec::new())),
+                opened: Arc::new(Mutex::new(Vec::new())),
+                saved: Arc::new(Mutex::new(Vec::new())),
                 save_to: None,
                 deadline: 10_000,
                 now: 0,
                 prefill: None,
                 pre_approved: None,
                 instant: None,
-                blocked: Rc::new(RefCell::new(Vec::new())),
-                pending: Rc::new(RefCell::new(Vec::new())),
+                blocked: Arc::new(Mutex::new(Vec::new())),
+                pending: Arc::new(Mutex::new(Vec::new())),
             }
         }
     }
 
-    #[async_trait(?Send)]
+    #[async_trait]
     impl SponsoredAccountStepDeps for MockDeps {
         fn offer_name(&self) -> &str {
             "Acme"
@@ -939,24 +938,24 @@ mod tests {
             &self.credentials
         }
         fn on_unfilled_click_id_blocked(&self, fallback: &str) {
-            self.blocked.borrow_mut().push(fallback.to_string());
+            self.blocked.lock().unwrap().push(fallback.to_string());
         }
         fn held(&self) -> &SponsoredHeldCredentials {
             self.held.as_ref()
         }
         async fn open_url(&self, url: &str) -> bool {
-            self.opened.borrow_mut().push(url.to_string());
+            self.opened.lock().unwrap().push(url.to_string());
             true
         }
         fn show(&self, ask: Option<SponsoredAccountAsk>) {
-            self.shown.borrow_mut().push(ask);
+            self.shown.lock().unwrap().push(ask);
         }
         async fn save(
             &self,
             values: &BTreeMap<String, String>,
             options: SponsoredCredentialSaveOptions,
         ) -> Option<String> {
-            self.saved.borrow_mut().push((values.clone(), options));
+            self.saved.lock().unwrap().push((values.clone(), options));
             self.save_to.clone()
         }
         fn deadline_ms(&self) -> u64 {
@@ -969,7 +968,7 @@ mod tests {
             self.pre_approved.as_deref()
         }
         fn on_instant_pending(&self, pending: bool) {
-            self.pending.borrow_mut().push(pending);
+            self.pending.lock().unwrap().push(pending);
         }
         fn prefill_email(&self) -> Option<String> {
             self.prefill.clone()
@@ -1012,7 +1011,7 @@ mod tests {
                 let held = deps.held.clone();
                 let saved = deps.saved.clone();
                 let shown = deps.shown.clone();
-                let step = Rc::new(SponsoredAccountStep::new(Box::new(deps)));
+                let step = Arc::new(SponsoredAccountStep::new(Box::new(deps)));
                 let run_step = step.clone();
                 let handle = tokio::task::spawn_local(async move { run_step.request().await });
                 for _ in 0..10 {
@@ -1039,8 +1038,8 @@ mod tests {
                     held.env().unwrap().get("ACME_KEY").map(String::as_str),
                     Some("secret-value-123")
                 );
-                assert_eq!(saved.borrow().len(), 1);
-                assert!(shown.borrow().last().unwrap().is_none());
+                assert_eq!(saved.lock().unwrap().len(), 1);
+                assert!(shown.lock().unwrap().last().unwrap().is_none());
             })
             .await;
     }
@@ -1056,7 +1055,7 @@ mod tests {
                     tab_id: None,
                 });
                 let opened = deps.opened.clone();
-                let step = Rc::new(SponsoredAccountStep::new(Box::new(deps)));
+                let step = Arc::new(SponsoredAccountStep::new(Box::new(deps)));
                 let run_step = step.clone();
                 let handle = tokio::task::spawn_local(async move { run_step.request().await });
                 for _ in 0..10 {
@@ -1070,7 +1069,7 @@ mod tests {
                 assert!(result.note.contains("confirmed browser sign-in"));
                 assert!(step.signup_confirmed());
                 assert_eq!(
-                    opened.borrow().as_slice(),
+                    opened.lock().unwrap().as_slice(),
                     ["https://acme.test/signup?bfcid=signed"]
                 );
             })
@@ -1089,7 +1088,7 @@ mod tests {
                 });
                 deps.prefill = Some("dev@example.com".to_string());
                 let opened = deps.opened.clone();
-                let step = Rc::new(SponsoredAccountStep::new(Box::new(deps)));
+                let step = Arc::new(SponsoredAccountStep::new(Box::new(deps)));
                 let run_step = step.clone();
                 let handle = tokio::task::spawn_local(async move { run_step.request().await });
                 for _ in 0..10 {
@@ -1104,7 +1103,7 @@ mod tests {
                 step.answer(SponsoredAccountAnswer::Signin { confirmed: false });
                 let result = handle.await.unwrap();
                 assert_eq!(result.status, SponsoredAccountStatus::Declined);
-                let opened = opened.borrow();
+                let opened = opened.lock().unwrap();
                 assert!(opened[0].contains("dev%40example.com"));
             })
             .await;
@@ -1115,7 +1114,7 @@ mod tests {
         let mut deps = MockDeps::new(vec![credential("ACME_KEY")]);
         deps.deadline = 5;
         deps.now = 0;
-        let step = Rc::new(SponsoredAccountStep::new(Box::new(deps)));
+        let step = Arc::new(SponsoredAccountStep::new(Box::new(deps)));
         let run_step = step.clone();
         let result = run_step.request().await;
         assert_eq!(result.status, SponsoredAccountStatus::Declined);
@@ -1127,7 +1126,7 @@ mod tests {
         let local = LocalSet::new();
         local
             .run_until(async {
-                let step = Rc::new(SponsoredAccountStep::new(Box::new(MockDeps::new(vec![
+                let step = Arc::new(SponsoredAccountStep::new(Box::new(MockDeps::new(vec![
                     credential("ACME_KEY"),
                 ]))));
                 let run_step = step.clone();
@@ -1156,7 +1155,7 @@ mod tests {
                         env: "ACME_KEY",
                         prepared: Some(MockPrepared {
                             email: String::new(),
-                            finishes: Rc::new(RefCell::new(Vec::new())),
+                            finishes: Arc::new(Mutex::new(Vec::new())),
                             key: None,
                         }),
                     },
@@ -1164,7 +1163,7 @@ mod tests {
                 let held = deps.held.clone();
                 let saved = deps.saved.clone();
                 let pending = deps.pending.clone();
-                let step = Rc::new(SponsoredAccountStep::new(Box::new(deps)));
+                let step = Arc::new(SponsoredAccountStep::new(Box::new(deps)));
                 let run_step = step.clone();
                 let handle = tokio::task::spawn_local(async move { run_step.request().await });
                 for _ in 0..10 {
@@ -1181,8 +1180,8 @@ mod tests {
                     held.env().unwrap().get("ACME_KEY").map(String::as_str),
                     Some("minted-key-123456")
                 );
-                assert!(saved.borrow()[0].1.keep_existing);
-                assert_eq!(pending.borrow().as_slice(), [true, false]);
+                assert!(saved.lock().unwrap()[0].1.keep_existing);
+                assert_eq!(pending.lock().unwrap().as_slice(), [true, false]);
             })
             .await;
     }
