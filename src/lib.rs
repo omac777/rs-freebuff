@@ -197,6 +197,7 @@ pub mod sponsored_signup_step;
 pub mod sponsored_skill;
 pub mod sponsored_skill_checks;
 pub mod sponsored_skill_delivery;
+pub mod sponsored_skill_client_support;
 pub mod sponsored_skill_fit;
 pub mod sponsored_skill_fit_format;
 pub mod sponsored_declared_installs;
