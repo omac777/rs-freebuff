@@ -9,20 +9,11 @@ use serde_json::Value;
 use crate::sponsored_skill_checks::SponsoredSkillCheckStatus;
 use crate::sponsored_step_driver::SponsoredStepDriveResult;
 
+pub use crate::agentic_ad_lab_batch::LabRunGrade;
+
 /// Characters kept of one tool call's input, and of one tool result.
 pub const LAB_TRACE_INPUT_CHARS: usize = 2_000;
 pub const LAB_TRACE_OUTPUT_CHARS: usize = 4_000;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LabRunGrade {
-    pub tier: String,
-    pub cause_key: String,
-    pub cause: String,
-    pub steps_completed: Option<u32>,
-    pub steps_total: Option<u32>,
-    pub grader: String,
-    pub rubric_version: String,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LabRunTraceEntry {

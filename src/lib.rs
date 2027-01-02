@@ -165,6 +165,7 @@ pub mod agentic_offer;
 pub mod web_agentic_offer;
 pub mod ad_expiry;
 pub mod agentic_ad_lab;
+pub mod agentic_ad_lab_batch;
 pub mod agentic_ad_lab_desktop;
 pub mod agentic_ad_lab_run;
 pub mod agentic_ad_lab_trace;
