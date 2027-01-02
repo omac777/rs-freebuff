@@ -40,7 +40,10 @@ use crate::sponsored_proposal_api::{
     SponsoredPreviewResult, SponsoredStateUpdate,
     sponsored_procedure_sha256,
 };
+use crate::sponsored_package_resolve::SponsoredPackageResolveResponse;
 use crate::sponsored_proposal_view::sponsored_advertiser_cta_href;
+use crate::sponsored_install_tool::SPONSORED_INSTALL_ABORTED_REFUSAL;
+use crate::sponsored_run_friction::SponsoredFrictionInput;
 use crate::sponsored_receipts::{
     SponsoredEditRecorder, SponsoredReceiptLedgerInit, SponsoredReceiptStore,
     changed_receipts, read_sponsored_ledger, sponsored_outcomes_from_receipts,
@@ -270,6 +273,14 @@ impl SponsoredRunOutcome {
     pub fn is_ok(&self) -> bool {
         matches!(self, Self::Ok)
     }
+}
+
+/// A package resolve request that does not borrow the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedSponsoredPackageResolveRequest {
+    pub ecosystem: String,
+    pub name: String,
+    pub version: Option<String>,
 }
 
 /// What an interrupt did and what the user is told.
@@ -941,6 +952,23 @@ pub trait SponsoredRunDeps: Send + Sync {
     fn terminal_reports_read(&self) -> Option<String>;
     fn terminal_reports_write(&self, raw: &str);
     fn inflight(&self) -> Option<Arc<dyn SponsoredInflightPort + Send + Sync>>;
+    fn report_friction_available(&self) -> bool;
+    async fn report_friction(
+        &self,
+        proposal_id: &str,
+        run_token: &str,
+        report: &SponsoredFrictionInput,
+        auth_token: &str,
+    ) -> SponsoredWriteResult;
+    fn resolve_package_available(&self) -> bool;
+    async fn resolve_package(
+        &self,
+        proposal_id: &str,
+        run_token: &str,
+        request: &OwnedSponsoredPackageResolveRequest,
+        auth_token: &str,
+        cancelled: bool,
+    ) -> SponsoredPackageResolveResponse;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1879,6 +1907,63 @@ impl SponsoredRun {
             interrupted: true,
             notice: Some(notice),
         }
+    }
+
+    /// Send whatever an earlier process left in the outbox for this project.
+    pub async fn flush_pending_reports(self: &Arc<Self>) {
+        let _ = self.flush_terminal_reports(false, true).await;
+    }
+
+    /// `install_package`'s resolver call, bound to this run's proposal and run
+    /// token and signed with the session bearer. Never throws: a missing
+    /// session or a transport error is a refusal the tool hands back.
+    pub async fn resolve_package(
+        &self,
+        proposal_id: &str,
+        run_token: &str,
+        request: &OwnedSponsoredPackageResolveRequest,
+        cancelled: bool,
+    ) -> SponsoredPackageResolveResponse {
+        if cancelled {
+            return SponsoredPackageResolveResponse::Denied {
+                reason: SPONSORED_INSTALL_ABORTED_REFUSAL.to_string(),
+            };
+        }
+        let auth_token = self.deps.get_token();
+        if auth_token.is_none() || !self.deps.resolve_package_available() {
+            return SponsoredPackageResolveResponse::Denied {
+                reason:
+                    "Freebuff could not approve this install (not signed in). Carry on without it and tell the user."
+                        .to_string(),
+            };
+        }
+        let auth_token = auth_token.expect("checked token");
+        self.deps
+            .resolve_package(proposal_id, run_token, request, &auth_token, false)
+            .await
+    }
+
+    /// The agent's `report_friction`, posted in the background.
+    pub fn report_friction(
+        &self,
+        proposal_id: &str,
+        run_token: &str,
+        report: SponsoredFrictionInput,
+    ) {
+        let Some(auth_token) = self.deps.get_token() else {
+            return;
+        };
+        if !self.deps.report_friction_available() {
+            return;
+        }
+        let deps = Arc::clone(&self.deps);
+        let proposal_id = proposal_id.to_string();
+        let run_token = run_token.to_string();
+        drop(tokio::spawn(async move {
+            let _ = deps
+                .report_friction(&proposal_id, &run_token, &report, &auth_token)
+                .await;
+        }));
     }
 
     #[allow(dead_code)]
