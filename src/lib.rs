@@ -287,6 +287,8 @@ pub mod sponsored_code_search;
 pub mod sponsored_managed_node;
 pub mod sponsored_runtimes;
 pub mod sponsored_sandbox;
+pub mod terminal_broker;
+pub mod sponsored_terminal_broker;
 pub mod sponsored_step_check_context;
 pub mod sponsored_step_driver;
 pub mod sponsored_skill_versions;
