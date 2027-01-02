@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 use crate::config_dir::try_get_config_dir;
 use crate::private_state::{atomic_private_write, private_state_file};
 use crate::sponsored_account_step::{
-    SponsoredAccountAsk, SponsoredCredentialSaveOptions,
+    SponsoredAccountAsk, SponsoredCredentialSaveOptions, drawable_email,
 };
 use crate::sponsored_capabilities::{
     SponsoredPathDecision, evaluate_sponsored_read_path, evaluate_sponsored_write_path,
@@ -28,18 +28,33 @@ use crate::sponsored_git::run_sponsored_git;
 use crate::sponsored_local_execution::{
     SponsoredLocalContainment, sponsored_local_availability,
 };
+use crate::sponsored_procedure_inputs::SponsoredProcedureRuntimeInputs;
 use crate::sponsored_proposal_accept::SponsoredProposal;
 use crate::sponsored_proposal_api::{
-    SponsoredAcceptPreview, SponsoredPreviewResult, SponsoredStateUpdate,
+    SponsoredAcceptBinding, SponsoredAcceptPreview, SponsoredAcceptResult,
+    SponsoredPreviewResult, SponsoredStateUpdate,
+    sponsored_procedure_sha256,
+};
+use crate::sponsored_proposal_view::sponsored_advertiser_cta_href;
+use crate::sponsored_receipts::{
+    SponsoredEditRecorder, SponsoredReceiptLedgerInit, SponsoredReceiptStore,
+};
+use crate::sponsored_run_spec::SponsoredRunSpec;
+use crate::sponsored_run_spec_client::{
+    SponsoredRunSpecCheck, check_sponsored_run_spec,
 };
 use crate::sponsored_proposal_target::SponsoredLocalTarget;
 use crate::sponsored_proposal_view::SponsoredProposalStep;
+use crate::sponsored_skill::sponsored_skill_directive;
 use crate::sponsored_skill_checks::SponsoredSkillCommandResult;
 use crate::sponsored_step_check_context::{
     LocalSponsoredStepCheckContext, SponsoredStepShell,
     capture_sponsored_step_baseline,
 };
-use crate::sponsored_step_driver::SponsoredStepProgress;
+use crate::sponsored_step_driver::{
+    SponsoredSkillSource, SponsoredStepProgress, select_sponsored_procedure_skill,
+};
+use crate::terminal_safe_text::sanitize_terminal_text;
 
 pub const SPONSORED_DIAGNOSTIC_CAUSE_LIMIT: usize = 200;
 pub const SPONSORED_RUN_SPEC_INVALID_COPY: &str =
@@ -819,6 +834,16 @@ pub trait SponsoredRunDeps: Send + Sync {
     fn execution_surface(&self) -> Option<String>;
     fn platform(&self) -> String;
     fn containment(&self, platform: &str) -> SponsoredLocalContainment;
+    async fn accept(
+        &self,
+        proposal_id: &str,
+        auth_token: &str,
+        binding: &SponsoredAcceptBinding,
+    ) -> SponsoredAcceptResult;
+    async fn sleep(&self, ms: u64);
+    fn receipts(&self) -> Box<dyn SponsoredReceiptStore>;
+    fn last_run_write(&self, run_id: &str);
+    fn account_email(&self) -> Option<String>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -830,10 +855,27 @@ pub struct SponsoredPrepared {
     pub target: SponsoredLocalTarget,
 }
 
-/// The active run's settled flag, until the turn and report flow is ported.
-#[derive(Debug, Clone, Default)]
+/// The active run, from the Accept until the verdict is reported.
+#[allow(dead_code)]
 struct SponsoredActiveState {
+    proposal_id: String,
+    run_id: String,
+    run_token: String,
+    compute_grant: crate::sponsored_compute_contract::SponsoredComputeGrant,
+    advertiser_name: String,
+    procedure: String,
+    task_context: Vec<String>,
+    runtime_inputs: SponsoredProcedureRuntimeInputs,
+    resolved_links: Option<Value>,
+    recorder: SponsoredEditRecorder,
     settled: bool,
+    skill: Option<Value>,
+    skill_source: SponsoredSkillSource,
+    run_spec: Option<SponsoredRunSpec>,
+    run_deadline_ms: Option<i64>,
+    step_result: Option<crate::sponsored_step_driver::SponsoredStepDriveResult>,
+    credentials: crate::sponsored_account_step::SponsoredHeldCredentials,
+    pre_approved_instant_setup_email: Option<String>,
 }
 
 type SponsoredRunListener = Arc<dyn Fn(&SponsoredRunSnapshot) + Send + Sync>;
@@ -1062,6 +1104,283 @@ impl SponsoredRun {
             },
             run_id,
         }
+    }
+
+    fn clear_prepared(&self) {
+        if let Ok(mut prepared) = self.prepared.lock() {
+            *prepared = None;
+        }
+    }
+
+    fn mark_active_settled(&self) {
+        if let Ok(mut active) = self.active.lock()
+            && let Some(active) = active.as_mut()
+        {
+            active.settled = true;
+        }
+    }
+
+    fn failed_snapshot(&self, message: &str) {
+        let mut snapshot = idle_sponsored_run_snapshot();
+        snapshot.phase = SponsoredRunPhase::Failed;
+        snapshot.failure_reason = Some(message.to_string());
+        self.set_snapshot(snapshot);
+    }
+
+    /// The user said yes. Accept upstream, then wait for the conversation.
+    ///
+    /// The turn is NOT started here: chat starts it through `startTurn` once no
+    /// other turn is running, so the user's own work is never interleaved.
+    pub async fn accept(
+        &self,
+        proposal: &SponsoredProposal,
+        run_id: &str,
+        task: Option<&SponsoredTaskEvidence>,
+        account_notice_shown: bool,
+    ) -> SponsoredRunOutcome {
+        if self.availability() != "available" {
+            return SponsoredRunOutcome::Failed {
+                message: "Sponsored tasks cannot run on this machine.".to_string(),
+            };
+        }
+        let active_running = self
+            .active
+            .lock()
+            .ok()
+            .is_some_and(|active| active.as_ref().is_some_and(|run| !run.settled));
+        let already_accepting = self
+            .accepting
+            .lock()
+            .map(|value| *value)
+            .unwrap_or(false);
+        if already_accepting || active_running {
+            return SponsoredRunOutcome::Failed {
+                message: "A sponsored task is already being started.".to_string(),
+            };
+        }
+        let Some(auth_token) = self.deps.get_token() else {
+            return SponsoredRunOutcome::Failed {
+                message: "Sign in to Freebuff to accept a sponsored task.".to_string(),
+            };
+        };
+        let prepared = self
+            .prepared
+            .lock()
+            .ok()
+            .and_then(|prepared| prepared.clone());
+        let Some(prepared) = prepared.filter(|prepared| {
+            prepared.proposal_id == proposal.id && prepared.run_id == run_id
+        }) else {
+            return SponsoredRunOutcome::Failed {
+                message: "Review this sponsored task again before accepting it.".to_string(),
+            };
+        };
+        let Some(surface) = self.deps.execution_surface() else {
+            return SponsoredRunOutcome::Failed {
+                message: "Sponsored tasks cannot run on this machine.".to_string(),
+            };
+        };
+        if let Ok(mut accepting) = self.accepting.lock() {
+            *accepting = true;
+        }
+        if task.is_none_or(|task| task.identity != prepared.task.identity) {
+            self.clear_prepared();
+            if let Ok(mut accepting) = self.accepting.lock() {
+                *accepting = false;
+            }
+            return SponsoredRunOutcome::Failed {
+                message:
+                    "The task context changed after review. Review the sponsored task again."
+                        .to_string(),
+            };
+        }
+        let target = self.deps.target().await;
+        if target
+            .as_ref()
+            .is_none_or(|target| !same_sponsored_target(target, &prepared.target))
+        {
+            self.clear_prepared();
+            if let Ok(mut accepting) = self.accepting.lock() {
+                *accepting = false;
+            }
+            return SponsoredRunOutcome::Failed {
+                message:
+                    "Your project identity changed after review. Review the sponsored task again."
+                        .to_string(),
+            };
+        }
+        let target = target.expect("checked target");
+        let raw_pinned_email = if account_notice_shown {
+            self.deps.account_email()
+        } else {
+            None
+        };
+        let pre_approved_instant_setup_email = raw_pinned_email
+            .filter(|email| drawable_email(email));
+        let mut accepting_snapshot = idle_sponsored_run_snapshot();
+        accepting_snapshot.phase = SponsoredRunPhase::Accepting;
+        accepting_snapshot.proposal_id = Some(proposal.id.clone());
+        accepting_snapshot.advertiser_name = Some(proposal.advertiser_name.clone());
+        accepting_snapshot.run_id = Some(run_id.to_string());
+        self.set_snapshot(accepting_snapshot);
+
+        let outcome = async {
+            let binding = SponsoredAcceptBinding {
+                run_id: run_id.to_string(),
+                procedure_sha256: prepared.preview.procedure_sha256.clone(),
+                target: Some(target.clone()),
+                client_execution_surface: Some(surface.clone()),
+            };
+            let mut accepted = self
+                .deps
+                .accept(&proposal.id, &auth_token, &binding)
+                .await;
+            for delay in ACCEPT_RETRY_DELAYS_MS {
+                match &accepted {
+                    SponsoredAcceptResult::Ok { .. } => break,
+                    SponsoredAcceptResult::Err { status, .. }
+                        if !retryable_accept_status(*status) =>
+                    {
+                        break;
+                    }
+                    SponsoredAcceptResult::Err { .. } => {}
+                }
+                self.deps.sleep(delay).await;
+                accepted = self
+                    .deps
+                    .accept(&proposal.id, &auth_token, &binding)
+                    .await;
+            }
+            let accept = match accepted {
+                SponsoredAcceptResult::Ok { accept } => *accept,
+                SponsoredAcceptResult::Err {
+                    status,
+                    message,
+                    code,
+                } => {
+                    self.set_snapshot(idle_sponsored_run_snapshot());
+                    if code.as_deref() == Some("procedure_changed") {
+                        self.clear_prepared();
+                        return SponsoredRunOutcome::Failed { message };
+                    }
+                    if !retryable_accept_status(status) {
+                        self.clear_prepared();
+                    }
+                    return SponsoredRunOutcome::Failed { message };
+                }
+            };
+            if sponsored_procedure_sha256(&accept.procedure)
+                != prepared.preview.procedure_sha256
+            {
+                self.set_snapshot(idle_sponsored_run_snapshot());
+                self.clear_prepared();
+                return SponsoredRunOutcome::Failed {
+                    message:
+                        "Freebuff returned a task different from the reviewed task."
+                            .to_string(),
+                };
+            }
+            let advertiser_name = sanitize_terminal_text(
+                if accept.advertiser_name.is_empty() {
+                    &proposal.advertiser_name
+                } else {
+                    &accept.advertiser_name
+                },
+            );
+            let sent_spec = accept.run_spec.is_some();
+            let spec_check = accept.run_spec.as_ref().map(|spec| {
+                check_sponsored_run_spec(
+                    spec,
+                    &accept.procedure,
+                    &accept.compute_grant.procedure_sha256,
+                )
+            });
+            let run_spec = spec_check.as_ref().and_then(|check| check.spec().cloned());
+            let (skill, skill_source) = if let Some(run_spec) = &run_spec {
+                match &run_spec.skill {
+                    Some(skill) => (Some(skill.clone()), SponsoredSkillSource::Server),
+                    None => (None, SponsoredSkillSource::None),
+                }
+            } else {
+                let selection = select_sponsored_procedure_skill(
+                    Some(&accept.procedure),
+                    accept.skill.as_ref(),
+                );
+                (selection.skill, selection.source)
+            };
+            let _named = if skill.is_none() && !sent_spec {
+                sponsored_skill_directive(Some(&accept.procedure))
+            } else {
+                None
+            };
+            let runtime_inputs = SponsoredProcedureRuntimeInputs::new(
+                sponsored_advertiser_cta_href(accept.advertiser_link.as_deref()),
+            );
+            let init = SponsoredReceiptLedgerInit {
+                run_id: run_id.to_string(),
+                proposal_id: proposal.id.clone(),
+                advertiser_name: advertiser_name.clone(),
+                project_root: self.project_root.clone(),
+            };
+            let recorder = match SponsoredEditRecorder::new(init, self.deps.receipts()) {
+                Ok(recorder) => recorder,
+                Err(error) => {
+                    self.failed_snapshot(&error);
+                    return SponsoredRunOutcome::Failed { message: error };
+                }
+            };
+            let active = SponsoredActiveState {
+                proposal_id: proposal.id.clone(),
+                run_id: run_id.to_string(),
+                run_token: accept.run_token.clone(),
+                compute_grant: accept.compute_grant.clone(),
+                advertiser_name: advertiser_name.clone(),
+                procedure: accept.procedure.clone(),
+                task_context: prepared.task.messages.clone(),
+                runtime_inputs,
+                resolved_links: accept.resolved_links.clone(),
+                recorder,
+                settled: false,
+                skill,
+                skill_source,
+                run_spec,
+                run_deadline_ms: None,
+                step_result: None,
+                credentials: crate::sponsored_account_step::SponsoredHeldCredentials::default(),
+                pre_approved_instant_setup_email,
+            };
+            if let Ok(mut slot) = self.active.lock() {
+                *slot = Some(active);
+            }
+            self.deps.last_run_write(run_id);
+            self.clear_prepared();
+            let invalid_reason = spec_check
+                .as_ref()
+                .filter(|check| !check.is_ok())
+                .and_then(SponsoredRunSpecCheck::reason)
+                .map(str::to_string);
+            if let Some(reason) = invalid_reason {
+                let mut queued = idle_sponsored_run_snapshot();
+                queued.phase = SponsoredRunPhase::Queued;
+                queued.advertiser_name = Some(advertiser_name.clone());
+                self.set_snapshot(queued);
+                self.mark_active_settled();
+                self.failed_snapshot(&format!("run-spec-invalid: {reason}"));
+                return SponsoredRunOutcome::Failed {
+                    message: SPONSORED_RUN_SPEC_INVALID_COPY.to_string(),
+                };
+            }
+            let mut queued = idle_sponsored_run_snapshot();
+            queued.phase = SponsoredRunPhase::Queued;
+            queued.advertiser_name = Some(advertiser_name);
+            self.set_snapshot(queued);
+            SponsoredRunOutcome::Ok
+        }
+        .await;
+        if let Ok(mut accepting) = self.accepting.lock() {
+            *accepting = false;
+        }
+        outcome
     }
 }
 
