@@ -196,6 +196,7 @@ pub mod sponsored_skill_checks;
 pub mod sponsored_skill_fit;
 pub mod sponsored_skill_fit_format;
 pub mod sponsored_declared_installs;
+pub mod sponsored_skill_layer2;
 pub mod sponsored_skill_lineage;
 pub mod sponsored_skill_registry;
 pub mod sponsored_step_check_context;
