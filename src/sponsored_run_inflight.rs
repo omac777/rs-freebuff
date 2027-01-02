@@ -195,6 +195,7 @@ fn inflight_file_stem(run_id: &str) -> String {
 }
 
 /// One project's in-flight records by its key: `<base>/<key>/<runId>.json`.
+#[derive(Debug, Clone)]
 pub struct SponsoredInflightKeyStore {
     directory: PathBuf,
 }

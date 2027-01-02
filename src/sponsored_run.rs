@@ -12,7 +12,18 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::config::{Config, DEFAULT_PACKAGE_NAME, home_dir_from_env};
 use crate::config_dir::try_get_config_dir;
+use crate::login::read_auth_token;
+use crate::sponsored_containment::sponsored_containment;
+use crate::sponsored_proposal_api::{
+    SponsoredPackageResolveRequest, accept_sponsored_proposal, preview_sponsored_proposal,
+    report_sponsored_friction, report_sponsored_run_state, resolve_sponsored_package,
+    sponsored_proposal_base_url_from_env,
+};
+use crate::sponsored_proposal_target::sponsored_proposal_local_target;
+use crate::sponsored_receipts::SponsoredReceiptFileStore;
+use crate::sponsored_run_inflight::{now_ms, sponsored_inflight_store};
 use crate::private_state::{atomic_private_write, private_state_file};
 use crate::sponsored_account_step::{
     SponsoredAccountAsk, SponsoredCredentialSaveOptions, drawable_email,
@@ -911,6 +922,306 @@ pub fn last_run_store(project_root: &Path) -> Result<LastRunStore, String> {
         key: file.key,
         target: file.target,
     })
+}
+
+/// The real dependency bundle: the network, the private state files and the
+/// local machine, in place of the test bundle.
+pub struct DefaultSponsoredRunDeps {
+    project_root: String,
+    base_url: String,
+    config: Config,
+    platform: String,
+    terminal_reports: TerminalReportStore,
+    receipts: SponsoredReceiptFileStore,
+    inflight: crate::sponsored_run_inflight::SponsoredInflightKeyStore,
+    last_run: LastRunStore,
+}
+
+/// Build the real dependencies for a project root.
+pub fn default_sponsored_run_deps(
+    project_root: &str,
+) -> Result<DefaultSponsoredRunDeps, String> {
+    let platform = if cfg!(target_os = "macos") {
+        "darwin"
+    } else if cfg!(target_os = "windows") {
+        "win32"
+    } else {
+        "linux"
+    };
+    let home = home_dir_from_env(|key| std::env::var(key).ok())
+        .ok_or_else(|| "Could not find your home folder.".to_string())?;
+    let config = Config::new(
+        DEFAULT_PACKAGE_NAME,
+        platform,
+        &home,
+        std::process::id(),
+        false,
+    );
+    let project_path = Path::new(project_root);
+    let terminal_reports = terminal_report_store(project_path)?;
+    let receipts = SponsoredReceiptFileStore::default_store()?;
+    let inflight = sponsored_inflight_store(project_path, None);
+    let last_run = last_run_store(project_path)?;
+    Ok(DefaultSponsoredRunDeps {
+        project_root: project_root.to_string(),
+        base_url: sponsored_proposal_base_url_from_env(),
+        config,
+        platform: platform.to_string(),
+        terminal_reports,
+        receipts,
+        inflight,
+        last_run,
+    })
+}
+
+impl DefaultSponsoredRunDeps {
+    fn credentials_value(&self) -> Option<Value> {
+        let text = fs::read_to_string(self.config.config_dir.join("credentials.json")).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+}
+
+#[async_trait]
+impl SponsoredRunDeps for DefaultSponsoredRunDeps {
+    async fn preview(
+        &self,
+        proposal_id: &str,
+        auth_token: &str,
+        target: &SponsoredLocalTarget,
+        surface: &str,
+    ) -> SponsoredPreviewResult {
+        preview_sponsored_proposal(
+            &self.base_url,
+            proposal_id,
+            auth_token,
+            Some(target),
+            Some(surface),
+        )
+        .await
+    }
+
+    async fn target(&self) -> Option<SponsoredLocalTarget> {
+        sponsored_proposal_local_target(Some(&self.project_root))
+    }
+
+    fn get_token(&self) -> Option<String> {
+        read_auth_token(&self.config).or_else(|| {
+            std::env::var("CODEBUFF_API_KEY")
+                .ok()
+                .filter(|value| !value.is_empty())
+        })
+    }
+
+    fn execution_surface(&self) -> Option<String> {
+        let os_release = if self.platform == "linux" {
+            fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default()
+        } else {
+            String::new()
+        };
+        cli_execution_surface(&self.platform, &os_release).map(str::to_string)
+    }
+
+    fn platform(&self) -> String {
+        self.platform.clone()
+    }
+
+    fn containment(&self, _platform: &str) -> SponsoredLocalContainment {
+        sponsored_containment()
+    }
+
+    async fn accept(
+        &self,
+        proposal_id: &str,
+        auth_token: &str,
+        binding: &SponsoredAcceptBinding,
+    ) -> SponsoredAcceptResult {
+        accept_sponsored_proposal(
+            &self.base_url,
+            proposal_id,
+            auth_token,
+            Some(binding),
+        )
+        .await
+    }
+
+    async fn sleep(&self, ms: u64) {
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+    }
+
+    fn receipts(&self) -> Box<dyn SponsoredReceiptStore> {
+        Box::new(self.receipts.clone())
+    }
+
+    fn last_run_write(&self, run_id: &str) {
+        self.last_run.write(run_id);
+    }
+
+    fn last_run_read(&self) -> Option<String> {
+        self.last_run.read()
+    }
+
+    fn account_email(&self) -> Option<String> {
+        self.credentials_value()?
+            .get("default")?
+            .get("email")?
+            .as_str()
+            .map(str::to_string)
+    }
+
+    async fn report_state(
+        &self,
+        proposal_id: &str,
+        run_token: &str,
+        update: &SponsoredStateUpdate,
+        auth_token: &str,
+    ) -> SponsoredWriteResult {
+        report_sponsored_run_state(
+            &self.base_url,
+            proposal_id,
+            run_token,
+            update,
+            auth_token,
+        )
+        .await
+    }
+
+    fn now(&self) -> i64 {
+        now_ms()
+    }
+
+    fn terminal_reports_read(&self) -> Option<String> {
+        self.terminal_reports.read()
+    }
+
+    fn terminal_reports_write(&self, raw: &str) {
+        self.terminal_reports.write(raw);
+    }
+
+    fn inflight(&self) -> Option<Arc<dyn SponsoredInflightPort + Send + Sync>> {
+        Some(Arc::new(self.inflight.clone()))
+    }
+
+    fn report_friction_available(&self) -> bool {
+        true
+    }
+
+    async fn report_friction(
+        &self,
+        proposal_id: &str,
+        run_token: &str,
+        report: &SponsoredFrictionInput,
+        auth_token: &str,
+    ) -> SponsoredWriteResult {
+        report_sponsored_friction(
+            &self.base_url,
+            proposal_id,
+            run_token,
+            report,
+            auth_token,
+        )
+        .await
+    }
+
+    fn resolve_package_available(&self) -> bool {
+        true
+    }
+
+    async fn resolve_package(
+        &self,
+        proposal_id: &str,
+        run_token: &str,
+        request: &OwnedSponsoredPackageResolveRequest,
+        auth_token: &str,
+        cancelled: bool,
+    ) -> SponsoredPackageResolveResponse {
+        if cancelled {
+            return SponsoredPackageResolveResponse::Denied {
+                reason: SPONSORED_INSTALL_ABORTED_REFUSAL.to_string(),
+            };
+        }
+        let request = SponsoredPackageResolveRequest {
+            ecosystem: &request.ecosystem,
+            name: &request.name,
+            version: request.version.as_deref(),
+        };
+        resolve_sponsored_package(
+            &self.base_url,
+            proposal_id,
+            run_token,
+            &request,
+            auth_token,
+            None,
+        )
+        .await
+    }
+}
+
+static SPONSORED_RUN_INSTANCE: Mutex<Option<Arc<SponsoredRun>>> = Mutex::new(None);
+
+/// The process's one sponsored run, for the project the CLI is in now.
+/// An idle run for another root is replaced; one with a run in flight stays.
+pub fn sponsored_run_for(project_root: &str) -> Result<Arc<SponsoredRun>, String> {
+    let mut slot = SPONSORED_RUN_INSTANCE
+        .lock()
+        .map_err(|_| "sponsored run instance lock poisoned".to_string())?;
+    if let Some(existing) = slot.as_ref()
+        && (existing.root() == project_root || !existing.idle())
+    {
+        return Ok(Arc::clone(existing));
+    }
+    let deps: Arc<dyn SponsoredRunDeps> = Arc::new(default_sponsored_run_deps(project_root)?);
+    let run = Arc::new(SponsoredRun::new(project_root, deps));
+    *slot = Some(Arc::clone(&run));
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let flushing = Arc::clone(&run);
+        handle.spawn(async move {
+            flushing.flush_pending_reports().await;
+        });
+    }
+    Ok(run)
+}
+
+/// The process's one sponsored run, when one was built.
+pub fn current_sponsored_run() -> Option<Arc<SponsoredRun>> {
+    SPONSORED_RUN_INSTANCE.lock().ok().and_then(|slot| slot.clone())
+}
+
+/// Replace the process's sponsored run, for callers and tests.
+pub fn set_sponsored_run_instance(run: Option<Arc<SponsoredRun>>) {
+    if let Ok(mut slot) = SPONSORED_RUN_INSTANCE.lock() {
+        *slot = run;
+    }
+}
+
+/// The other folders' outbox and in-flight keys this process should replay.
+pub fn sponsored_foreign_outbox_keys(
+    directory: &Path,
+    own_key: &str,
+    inflight_keys: &[String],
+) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    let mut push = |key: &str| {
+        if key != own_key && !keys.iter().any(|existing| existing == key) {
+            keys.push(key.to_string());
+        }
+    };
+    if let Ok(entries) = fs::read_dir(directory) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if let Some(stem) = name.strip_suffix(".json")
+                && stem.len() == 64
+                && stem.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                push(stem);
+            }
+        }
+    }
+    for key in inflight_keys {
+        if key.len() == 64 && key.chars().all(|c| c.is_ascii_hexdigit()) {
+            push(key);
+        }
+    }
+    keys
 }
 
 /// The dependency bundle a sponsored run is built with, in place of a
