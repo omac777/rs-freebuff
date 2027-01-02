@@ -282,6 +282,8 @@ pub mod sponsored_skill_layer2;
 pub mod sponsored_skill_lineage;
 pub mod sponsored_skill_registry;
 pub mod sponsored_override_tools;
+pub mod sponsored_toolchain;
+pub mod sponsored_code_search;
 pub mod sponsored_step_check_context;
 pub mod sponsored_step_driver;
 pub mod sponsored_skill_versions;
