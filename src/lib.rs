@@ -296,6 +296,7 @@ pub mod sponsored_step_driver;
 pub mod sponsored_skill_versions;
 pub mod sponsored_verification_reporting;
 pub mod sponsored_windows;
+pub mod sponsored_windows_paths;
 pub mod cli_logger;
 pub mod log_shipper;
 pub mod fatal_crash_report;

@@ -17,6 +17,10 @@ use crate::sponsored_capabilities::{
     SponsoredPathDecision, evaluate_sponsored_write_path,
 };
 use crate::sponsored_run::contain_sponsored_path;
+use crate::sponsored_windows_paths::{
+    same_windows_path, sponsored_windows_segment_refusal, windows_native_path,
+    windows_native_relative,
+};
 
 const READ_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 
@@ -181,6 +185,14 @@ fn unsupported() -> SponsoredFsError {
     )
 }
 
+fn join_windows_child(parent: &str, name: &str) -> String {
+    if parent.ends_with('\\') {
+        format!("{parent}{name}")
+    } else {
+        format!("{parent}\\{name}")
+    }
+}
+
 fn staging_name() -> String {
     format!(".sponsored-write-{}.tmp", uuid::Uuid::new_v4())
 }
@@ -270,6 +282,7 @@ impl DirectoryAnchor {
 pub struct SponsoredRootedFileSystem {
     workspace_root: String,
     canonical_root: String,
+    native_root: Option<String>,
     pinning: SponsoredDirectoryPinning,
     root_identity: (u64, u64),
     proven_pins: Mutex<BTreeSet<String>>,
@@ -310,9 +323,17 @@ impl SponsoredRootedFileSystem {
             ));
         }
         let root_identity = (root_stat.dev(), root_stat.ino());
+        let native_root = if pinning == SponsoredDirectoryPinning::Lstat {
+            Some(windows_native_path(Path::new(&canonical_root)).map_err(|_| {
+                SponsoredFsError::plain("A sponsored run requires a worktree directory.")
+            })?)
+        } else {
+            None
+        };
         Ok(Self {
             workspace_root: workspace_root.to_string(),
             canonical_root,
+            native_root,
             pinning,
             root_identity,
             proven_pins: Mutex::new(BTreeSet::new()),
@@ -323,6 +344,60 @@ impl SponsoredRootedFileSystem {
     fn race(&self, phase: &str, path: &str) {
         if let Some(window) = &self.race_window {
             window(phase, path);
+        }
+    }
+
+    fn assert_windows_in_place(
+        &self,
+        target: &str,
+        expected: &str,
+        verb: SponsoredFsVerb,
+        logical: &str,
+    ) -> Result<(), SponsoredFsError> {
+        let actual = windows_native_path(Path::new(target))
+            .map_err(|error| self.logical_error(&error, verb, logical))?;
+        if !same_windows_path(&actual, expected) {
+            return Err(redirect_refusal(verb));
+        }
+        Ok(())
+    }
+
+    fn assert_windows_spelling(&self, target: &str) -> Result<(), SponsoredFsError> {
+        let relative = path_relative(Path::new(&self.canonical_root), Path::new(target));
+        let relative = relative.to_string_lossy();
+        if relative.starts_with("..") || Path::new(relative.as_ref()).is_absolute() {
+            return Ok(());
+        }
+        for part in relative.split(['/', '\\']).filter(|part| !part.is_empty()) {
+            if let Some(refusal) = sponsored_windows_segment_refusal(part) {
+                return Err(SponsoredFsError::coded("EINVAL", refusal));
+            }
+        }
+        Ok(())
+    }
+
+    fn rename_in_directory(
+        &self,
+        from: &str,
+        to: &str,
+        logical: &str,
+    ) -> Result<(), SponsoredFsError> {
+        let mut attempt: u32 = 0;
+        loop {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    let transient = self.pinning == SponsoredDirectoryPinning::Lstat
+                        && matches!(code_of(&error), Some("EPERM" | "EACCES" | "EBUSY"));
+                    if !transient || attempt >= 4 {
+                        return Err(self.logical_error(&error, SponsoredFsVerb::Write, logical));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        25 * u64::from(attempt + 1),
+                    ));
+                    attempt += 1;
+                }
+            }
         }
     }
 
@@ -419,7 +494,16 @@ impl SponsoredRootedFileSystem {
                     "A sponsored run’s worktree was replaced while it ran.",
                 ));
             }
-            return Ok(self.path_anchor(&self.canonical_root, None));
+            let native_root = self.native_root.as_deref().ok_or_else(|| {
+                SponsoredFsError::plain("A sponsored run requires a worktree directory.")
+            })?;
+            self.assert_windows_in_place(
+                &self.canonical_root,
+                native_root,
+                verb,
+                &self.canonical_root,
+            )?;
+            return Ok(self.path_anchor(&self.canonical_root, Some(native_root.to_string())));
         }
         let handle = OpenOptions::new()
             .read(true)
@@ -456,7 +540,14 @@ impl SponsoredRootedFileSystem {
                     format!("ENOTDIR: '{logical}' is not a directory"),
                 ));
             }
-            return Ok(self.path_anchor(&target, None));
+            let native = parent.native.as_deref().map(|native| join_windows_child(native, name));
+            let Some(native) = native else {
+                return Err(SponsoredFsError::plain(
+                    "A sponsored run requires a worktree directory.",
+                ));
+            };
+            self.assert_windows_in_place(&target, &native, verb, &logical)?;
+            return Ok(self.path_anchor(&target, Some(native)));
         }
         let handle = match OpenOptions::new()
             .read(true)
@@ -509,9 +600,14 @@ impl SponsoredRootedFileSystem {
         let logical = format!("{}/{}", anchor.logical, leaf);
         if self.pinning == SponsoredDirectoryPinning::Lstat
             && let Ok(stat) = fs::symlink_metadata(anchor.child(leaf))
-            && stat.file_type().is_symlink()
         {
-            return Err(symlink_refusal(verb));
+            if stat.file_type().is_symlink() {
+                return Err(symlink_refusal(verb));
+            }
+            if let Some(native) = anchor.native.as_deref() {
+                let expected = join_windows_child(native, leaf);
+                self.assert_windows_in_place(&anchor.child(leaf), &expected, verb, &logical)?;
+            }
         }
         let mut options = OpenOptions::new();
         if read {
@@ -542,9 +638,11 @@ impl SponsoredRootedFileSystem {
         if stat.file_type().is_symlink() {
             return Err(symlink_refusal(verb));
         }
-        let _ = &anchor.native;
-        if self.pinning == SponsoredDirectoryPinning::Lstat {
-            let _ = redirect_refusal;
+        if self.pinning == SponsoredDirectoryPinning::Lstat
+            && let Some(native) = anchor.native.as_deref()
+        {
+            let expected = join_windows_child(native, leaf);
+            self.assert_windows_in_place(&anchor.child(leaf), &expected, verb, &logical)?;
         }
         Ok(stat)
     }
@@ -554,13 +652,26 @@ impl SponsoredRootedFileSystem {
         if relative.as_os_str().is_empty() {
             return Ok(());
         }
-        let relative = relative.to_string_lossy().replace('\\', "/");
-        match evaluate_sponsored_write_path(Some(&relative), &self.canonical_root) {
-            SponsoredPathDecision::Allowed { .. } => Ok(()),
-            SponsoredPathDecision::Denied { message, .. } => {
-                Err(SponsoredFsError::coded("EACCES", message))
+        let mut candidates = vec![relative.to_string_lossy().replace('\\', "/")];
+        if self.pinning == SponsoredDirectoryPinning::Lstat {
+            let Some(native_root) = self.native_root.as_deref() else {
+                return Err(redirect_refusal(SponsoredFsVerb::Write));
+            };
+            let Some(native) = windows_native_relative(native_root, resolved) else {
+                return Err(redirect_refusal(SponsoredFsVerb::Write));
+            };
+            if !native.is_empty() {
+                candidates.push(native.replace('\\', "/"));
             }
         }
+        for candidate in candidates {
+            if let SponsoredPathDecision::Denied { message, .. } =
+                evaluate_sponsored_write_path(Some(&candidate), &self.canonical_root)
+            {
+                return Err(SponsoredFsError::coded("EACCES", message));
+            }
+        }
+        Ok(())
     }
 
     fn checked(
@@ -569,7 +680,16 @@ impl SponsoredRootedFileSystem {
         verb: SponsoredFsVerb,
         allow_missing: bool,
     ) -> Result<String, SponsoredFsError> {
+        if self.pinning == SponsoredDirectoryPinning::Lstat
+            && let Some(requested) = requested
+        {
+            let spelled = Path::new(&self.canonical_root).join(requested);
+            self.assert_windows_spelling(&spelled.to_string_lossy())?;
+        }
         let resolved = rooted_path(&self.workspace_root, requested, verb, allow_missing)?;
+        if self.pinning == SponsoredDirectoryPinning::Lstat {
+            self.assert_windows_spelling(&resolved)?;
+        }
         self.race("checked", &resolved);
         Ok(resolved)
     }
@@ -787,9 +907,13 @@ impl SponsoredRootedFileSystem {
                 let _ = fs::remove_file(anchor.child(&staged));
                 return Err(error);
             }
-            if let Err(error) = fs::rename(anchor.child(&staged), anchor.child(&leaf)) {
+            if let Err(error) = self.rename_in_directory(
+                &anchor.child(&staged),
+                &anchor.child(&leaf),
+                &resolved,
+            ) {
                 let _ = fs::remove_file(anchor.child(&staged));
-                return Err(self.logical_error(&error, SponsoredFsVerb::Write, &resolved));
+                return Err(error);
             }
             Ok(())
         })
@@ -836,6 +960,11 @@ pub fn probe_sponsored_file_layer(
         };
     };
     if pinning == SponsoredDirectoryPinning::Lstat {
+        if windows_native_path(&root).is_err() {
+            return SponsoredFileLayerSupport::Unavailable {
+                reason: "worktree-unreadable",
+            };
+        }
         return SponsoredFileLayerSupport::Available { pinning };
     }
     let Ok(handle) = OpenOptions::new()
