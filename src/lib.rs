@@ -170,6 +170,8 @@ pub mod sponsored_account_step;
 pub mod sponsored_agent;
 pub mod sponsored_availability;
 pub mod sponsored_offer;
+pub mod sponsored_proposal_accept;
+pub mod sponsored_proposal_api;
 pub mod sponsored_proposal_control;
 pub mod sponsored_receipts;
 pub mod sponsored_run_exit;

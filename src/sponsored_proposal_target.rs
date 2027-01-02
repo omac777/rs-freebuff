@@ -10,7 +10,7 @@ use std::time::Duration;
 use regex::Regex;
 use serde::Serialize;
 
-fn normalize_repo_full_name(raw: &str) -> Option<String> {
+pub fn normalize_repo_full_name(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_matches('/');
     let cleaned = trimmed
         .strip_suffix(".git")
